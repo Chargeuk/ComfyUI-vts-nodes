@@ -20,15 +20,20 @@ def _output_root():
     return Path(folder_paths.get_output_directory()).resolve()
 
 
+def _audio_root(directory):
+    # Blank retains the original ComfyUI output location for existing workflows.
+    return Path(directory).expanduser().resolve() if directory else _output_root()
+
+
 def _relative_path(root, value):
     if not isinstance(value, str) or not value or "\x00" in value:
-        raise ValueError("Audio paths must be nonempty relative paths under the output directory")
+        raise ValueError("Audio paths must be nonempty relative paths under the selected directory")
     path = Path(value.replace("\\", "/"))
     if path.is_absolute() or PureWindowsPath(value).drive or any(part in ("", ".", "..") for part in value.replace("\\", "/").split("/")):
-        raise ValueError("Audio paths must stay under the output directory; absolute paths and traversal are not allowed")
+        raise ValueError("Audio paths must stay under the selected directory; absolute paths and traversal are not allowed")
     resolved = (root / path).resolve()
     if not resolved.is_relative_to(root):
-        raise ValueError("Audio path resolves outside the output directory")
+        raise ValueError("Audio path resolves outside the selected directory")
     return resolved
 
 
@@ -38,7 +43,7 @@ def _operation_directory(root, filename_prefix):
     prefix.parent.mkdir(parents=True, exist_ok=True)
     parent = prefix.parent.resolve()
     if not parent.is_relative_to(root):
-        raise ValueError("Audio output directory resolves outside the output directory")
+        raise ValueError("Audio output directory resolves outside the selected directory")
     directory = Path(tempfile.mkdtemp(prefix=prefix.name + "_", dir=parent))
     completed = False
     try:
@@ -85,7 +90,7 @@ def _head(root, chunks):
     return path, record
 
 
-def save_audio_chunk(audio, filename_prefix="audio/chunk", chunks=None):
+def save_audio_chunk(audio, filename_prefix="audio/chunk", chunks=None, chunk_directory=""):
     waveform = audio["waveform"]
     if not isinstance(waveform, torch.Tensor) or waveform.ndim != 3 or waveform.shape[0] != 1:
         raise ValueError("Save Audio Chunk requires waveform shape [1, channels, samples]")
@@ -94,7 +99,7 @@ def save_audio_chunk(audio, filename_prefix="audio/chunk", chunks=None):
     sample_rate = _positive_int(audio["sample_rate"], "sample_rate")
     channels = _positive_int(waveform.shape[1], "channels")
     frames = _positive_int(waveform.shape[2], "samples")
-    root = _output_root()
+    root = _audio_root(chunk_directory)
     previous, count, total = None, 0, 0
     if chunks is not None:
         previous_path, record = _head(root, chunks)
@@ -155,14 +160,15 @@ def _ordered_chunks(root, chunks):
     return ordered
 
 
-def assemble_audio_chunks(chunks, filename_prefix="audio/assembled", return_audio=False):
+def assemble_audio_chunks(chunks, filename_prefix="audio/assembled", return_audio=False, chunk_directory="", wav_directory=""):
     if type(return_audio) is not bool:
         raise ValueError("return_audio must be a boolean")
-    root = _output_root()
-    ordered = _ordered_chunks(root, chunks)
+    chunk_root = _audio_root(chunk_directory)
+    wav_root = _audio_root(wav_directory)
+    ordered = _ordered_chunks(chunk_root, chunks)
     sample_rate, channels = chunks["sample_rate"], chunks["channels"]
     audio = None
-    with _operation_directory(root, filename_prefix) as directory:
+    with _operation_directory(wav_root, filename_prefix) as directory:
         temporary = directory / "audio.partial.wav"
         with sf.SoundFile(temporary, "w", samplerate=sample_rate, channels=channels, format="RF64", subtype="FLOAT") as sink:
             for path, expected_frames in ordered:
@@ -185,29 +191,33 @@ def assemble_audio_chunks(chunks, filename_prefix="audio/assembled", return_audi
 
 class VTSSaveAudioChunk:
     EXPERIMENTAL = True
+    VTS_AUDIO_WIDGETS_LAST = ("chunk_directory",)
 
     @classmethod
     def INPUT_TYPES(cls):
         return {"required": {"audio": ("AUDIO",), "filename_prefix": ("STRING", {"default": "audio/chunk"})},
-                "optional": {"chunks": (MANIFEST_TYPE,)}}
+                "optional": {"chunks": (MANIFEST_TYPE,), "chunk_directory": ("STRING", {"default": "", "tooltip": "Chunk folder; blank uses the ComfyUI output directory. Relative paths use the working directory."})}}
 
     RETURN_TYPES = (MANIFEST_TYPE, "STRING")
     RETURN_NAMES = ("chunks", "chunk_path")
     FUNCTION = "save"
     CATEGORY = "VTS/audio"
     OUTPUT_NODE = True
-    DESCRIPTION = "Save already overlap-trimmed audio losslessly as float32 WAV and append a small disk manifest. Prefix is relative to the ComfyUI output directory."
+    DESCRIPTION = "Save already overlap-trimmed audio losslessly as float32 WAV and append a small disk manifest. Prefix is relative to the chunk directory."
 
-    def save(self, audio, filename_prefix="audio/chunk", chunks=None):
-        return save_audio_chunk(audio, filename_prefix, chunks)
+    def save(self, audio, filename_prefix="audio/chunk", chunks=None, chunk_directory=""):
+        return save_audio_chunk(audio, filename_prefix, chunks, chunk_directory)
 
 
 class VTSAssembleAudioChunks:
+    VTS_AUDIO_WIDGETS_LAST = ("chunk_directory", "wav_directory")
+
     @staticmethod
     def DISK_AUDIO_EXECUTE(bound, controls):
         from vts_disk_audio import DiskAudio
         arguments = bound.arguments
-        path, _ = assemble_audio_chunks(arguments["chunks"], arguments.get("filename_prefix", "audio/assembled"), False)
+        path, _ = assemble_audio_chunks(arguments["chunks"], arguments.get("filename_prefix", "audio/assembled"), False,
+                                        arguments.get("chunk_directory", ""), arguments.get("wav_directory", ""))
         return path, DiskAudio.from_file(path)
 
     EXPERIMENTAL = True
@@ -215,7 +225,9 @@ class VTSAssembleAudioChunks:
     @classmethod
     def INPUT_TYPES(cls):
         return {"required": {"chunks": (MANIFEST_TYPE,), "filename_prefix": ("STRING", {"default": "audio/assembled"}),
-                             "return_audio": ("BOOLEAN", {"default": False, "tooltip": "Loads the entire final waveform into CPU RAM when enabled. The tensor shares this buffer; file-only mode returns no AUDIO tensor. Selecting audio_return_type=DiskAudio overrides this switch and returns a disk reference without loading the full waveform."})}}
+                             "return_audio": ("BOOLEAN", {"default": False, "tooltip": "Loads the entire final waveform into CPU RAM when enabled. The tensor shares this buffer; file-only mode returns no AUDIO tensor. Selecting audio_return_type=DiskAudio overrides this switch and returns a disk reference without loading the full waveform."})},
+                "optional": {"chunk_directory": ("STRING", {"default": "", "tooltip": "Chunk folder; blank uses the ComfyUI output directory. Relative paths use the working directory."}),
+                             "wav_directory": ("STRING", {"default": "", "tooltip": "Assembled WAV folder; blank uses the ComfyUI output directory. Relative paths use the working directory."})}}
 
     RETURN_TYPES = ("STRING", "AUDIO")
     RETURN_NAMES = ("audio_path", "audio")
@@ -224,8 +236,8 @@ class VTSAssembleAudioChunks:
     OUTPUT_NODE = True
     DESCRIPTION = "Stream saved audio chunks into one lossless RF64 WAV in manifest order. File-only mode keeps audio RAM bounded by a block; full AUDIO output is opt-in."
 
-    def assemble(self, chunks, filename_prefix="audio/assembled", return_audio=False):
-        return assemble_audio_chunks(chunks, filename_prefix, return_audio)
+    def assemble(self, chunks, filename_prefix="audio/assembled", return_audio=False, chunk_directory="", wav_directory=""):
+        return assemble_audio_chunks(chunks, filename_prefix, return_audio, chunk_directory, wav_directory)
 
 
 NODE_CLASS_MAPPINGS = {"VTS Save Audio Chunk": VTSSaveAudioChunk, "VTS Assemble Audio Chunks": VTSAssembleAudioChunks}

@@ -74,6 +74,9 @@ def disk_audio_node(cls, *, prefix=None, control_prefix='audio_', keep_disk_inpu
         def input_types(current_cls):
             schema = copy.deepcopy(original_inputs(current_cls))
             schema.setdefault('optional', {}).update(copy.deepcopy(specs))
+            # New node-specific widgets must follow existing DiskAudio widgets in saved workflows.
+            for name in getattr(current_cls, 'VTS_AUDIO_WIDGETS_LAST', ()):
+                schema['optional'][name] = schema['optional'].pop(name)
             for group in ('required', 'optional'):
                 for name in inputs:
                     if name in schema.get(group, {}):
