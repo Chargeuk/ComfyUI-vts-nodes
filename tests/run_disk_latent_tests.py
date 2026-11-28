@@ -16,7 +16,7 @@ patterns = (
     "test_disk_audio*.py", "test_disk_latent*.py", "test_generated_wrappers*.py", "test_ksampler.py",
     "test_qwen_reference_latent_cache.py", "test_h3_loop_context.py",
     "test_h3_motion_context.py", "test_minimax_h3_masked_video_conditioning.py",
-    "test_tiled_decode_colour_match.py",
+    "test_tiled_decode_colour_match.py", "test_fast_h3_decode.py",
 )
 suite = unittest.TestSuite(
     unittest.defaultTestLoader.discover(str(Path(__file__).parent), pattern=pattern)
