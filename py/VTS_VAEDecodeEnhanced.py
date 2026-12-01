@@ -1,0 +1,317 @@
+"""Independent spatial/temporal VAE tiling and optional video postprocessing."""
+import logging
+import os
+import sys
+import weakref
+
+import folder_paths
+import torch
+from comfy import model_management
+
+_node_dir = os.path.dirname(__file__)
+if _node_dir not in sys.path:
+    sys.path.append(_node_dir)
+
+from VTS_VAEDecodeTiled import VTS_VAEDecodeTiled
+from VTS_VAEDecodeTiledColourMatch import _context_video, _fast_decoder_class, _merserk_inputs, _offload_fast_model
+from VTS_MiniMaxH3MotionContext import FRAME_PER_TOKEN, _context_length, _pixel_frames, _resize, _steps_for_frames
+from VTS_MerserkTemporalEnhance import VTSMerserkTemporalEnhance
+from vtsUtils import DiskImage, ensure_image_output_defaults, resolve_list_mapped_output_identity, save_images
+from vts_latent_nodes import disk_latent_node
+from vts_h3_context import context_controls, store_context
+
+LOG = logging.getLogger(__name__)
+CONTEXT_SOURCES = ["None", "Provided context samples", "Decoded frames (before RelayVSR)",
+                   "Processed frames (before Merserk)", "Merserk — original frames",
+                   "Merserk — interpolated frames"]
+
+
+def _positions(length, size, overlap):
+    size = max(1, min(length, size))
+    overlap = min(max(0, overlap), size - 1)
+    positions = [0]
+    while positions[-1] + size < length:
+        positions.append(min(positions[-1] + size - overlap, length - size))
+    return [(p, min(p + size, length)) for p in positions]
+
+
+def _ramp(length, start, end, total, overlap, device):
+    weight = torch.ones(length, device=device, dtype=torch.float32)
+    n = min(overlap, length)
+    if n and start:
+        weight[:n] = torch.arange(1, n + 1, device=device) / (n + 1)
+    if n and end < total:
+        weight[-n:] = torch.minimum(weight[-n:], torch.arange(n, 0, -1, device=device) / (n + 1))
+    return weight
+
+
+def _forecast(vae, latent, fast):
+    """Return exact decoded dimensions and the frame count for a latent prefix."""
+    spatial = 16 if fast else int(vae.spacial_compression_decode())
+    if latent.ndim == 4:
+        return latent.shape[-2] * spatial, latent.shape[-1] * spatial, 1, lambda n: n
+    stage = getattr(vae, "first_stage_model", None)
+    if fast:
+        frames = lambda n: _pixel_frames(n) if n else 0
+    elif callable(getattr(stage, "decode_output_shape", None)):
+        def frames(n):
+            if not n:
+                return 0
+            shape = list(latent.shape)
+            shape[2] = n
+            return int(stage.decode_output_shape(shape)[2])
+    else:
+        ratio = getattr(vae, "upscale_ratio", None)
+        temporal = ratio[0] if isinstance(ratio, (tuple, list)) else vae.temporal_compression_decode()
+        frames = lambda n: (int(temporal(n)) if callable(temporal) else int(n * (temporal or 1))) if n else 0
+    return latent.shape[-2] * spatial, latent.shape[-1] * spatial, frames(latent.shape[2]), frames
+
+
+def _decode_tiles(vae, latent, decode_piece, tile_x, tile_y, overlap, tile_t, overlap_t, fast=False):
+    height, width, count, frame_at = _forecast(vae, latent, fast)
+    spatial = 16 if fast else int(vae.spacial_compression_decode())
+    spatial_tiled = tile_x > 0 and tile_y > 0 and (tile_x < width or tile_y < height)
+    video = latent.ndim == 5
+    temporal_tiled = video and count > 1 and tile_t > 0 and tile_t < count
+    if not spatial_tiled and not temporal_tiled:
+        images = decode_piece(latent)
+        return images.reshape(-1, *images.shape[-3:]) if images.ndim == 5 else images
+    xsize = max(1, tile_x // spatial) if spatial_tiled else latent.shape[-1]
+    ysize = max(1, tile_y // spatial) if spatial_tiled else latent.shape[-2]
+    ov = max(0, overlap // spatial) if spatial_tiled else 0
+    xs = _positions(latent.shape[-1], xsize, ov)
+    ys = _positions(latent.shape[-2], ysize, ov)
+    h3 = video and latent.shape[1] == 24 and (fast or callable(getattr(getattr(vae, "first_stage_model", None), "decode_output_shape", None)))
+    if temporal_tiled:
+        steps = int(latent.shape[2])
+        # H3 windows must start at a five-token cycle, including their context.
+        if h3:
+            core = max(5, (tile_t // 17) * 5)
+            # The causal H3 decoder needs neighboring tokens at boundaries.
+            # Fast H3 can honor zero overlap directly.
+            context = ((max(0, overlap_t) + 16) // 17) * 5
+            if not fast:
+                context = max(5, context)
+        else:
+            ratio = max(1, count / steps)
+            core = max(1, int(tile_t / ratio))
+            context = int((max(0, overlap_t) + ratio - 1) / ratio)
+        intervals = [(s, min(s + core, steps)) for s in range(0, steps, core)]
+    else:
+        context = 0
+        intervals = [(0, int(latent.shape[2]) if video else 1)]
+    output = None
+    for start, end in intervals:
+        model_management.throw_exception_if_processing_interrupted()
+        a, b = max(0, start - context), min(latent.shape[2], end + context) if video else 1
+        # Overlap must not turn each requested short-clip tile into a full decode.
+        # Keep the H3 start phase aligned and retain whichever context fits.
+        if temporal_tiled and len(intervals) > 1 and a == 0 and b == latent.shape[2]:
+            if start > 0:
+                a = start
+            else:
+                b = max(end, b - 1)
+        dest0, dest1 = (frame_at(start), frame_at(end)) if video else (0, 1)
+        local0 = frame_at(start - a)
+        wanted = dest1 - dest0
+        # Causal VAEs often emit only one frame for a fresh first token. Add
+        # the minimum preceding context when a split would otherwise lose frames.
+        while video and a > 0 and frame_at(b - a) < local0 + wanted:
+            a = max(0, a - (5 if h3 else 1))
+            local0 = frame_at(start - a)
+        canvas = weights = None
+        for y0, y1 in ys:
+            for x0, x1 in xs:
+                piece = latent[:, :, a:b, y0:y1, x0:x1] if video else latent[:, :, y0:y1, x0:x1]
+                try:
+                    decoded = decode_piece(piece)
+                except (torch.OutOfMemoryError, RuntimeError) as exc:
+                    if isinstance(exc, torch.OutOfMemoryError) or "out of memory" in str(exc).lower() or "out of vram" in str(exc).lower():
+                        raise RuntimeError("VAE tile decode ran out of memory: latent shape %s, tile x=%d:%d y=%d:%d t=%d:%d; reduce tile sizes." % (tuple(latent.shape), x0, x1, y0, y1, a, b)) from exc
+                    raise
+                if video:
+                    if decoded.ndim == 4:
+                        decoded = decoded.reshape(latent.shape[0], -1, *decoded.shape[-3:])
+                    if decoded.ndim != 5 or decoded.shape[1] < local0 + wanted:
+                        raise ValueError("VAE temporal tile produced an incompatible frame count.")
+                    decoded = decoded[:, local0:local0 + wanted]
+                else:
+                    decoded = decoded.unsqueeze(1)
+                py0, py1, px0, px1 = y0 * spatial, y1 * spatial, x0 * spatial, x1 * spatial
+                if tuple(decoded.shape[2:4]) != (py1 - py0, px1 - px0):
+                    raise ValueError("VAE tile output has unexpected spatial dimensions: %s." % (tuple(decoded.shape),))
+                if canvas is None:
+                    canvas = torch.zeros((latent.shape[0], wanted, height, width, decoded.shape[-1]), device=decoded.device, dtype=decoded.dtype)
+                    weights = torch.zeros((height, width), device=decoded.device, dtype=torch.float32)
+                wy = _ramp(py1 - py0, py0, py1, height, ov * spatial, decoded.device)
+                wx = _ramp(px1 - px0, px0, px1, width, ov * spatial, decoded.device)
+                weight = wy[:, None] * wx[None, :]
+                canvas[:, :, py0:py1, px0:px1] += decoded * weight[None, None, :, :, None]
+                weights[py0:py1, px0:px1] += weight
+        canvas /= weights.clamp_min(1e-8)[None, None, :, :, None]
+        if output is None:
+            output = torch.empty((latent.shape[0], count, height, width, canvas.shape[-1]), device=canvas.device, dtype=canvas.dtype)
+        output[:, dest0:dest1] = canvas
+    return output.reshape(-1, height, width, output.shape[-1])
+
+
+@disk_latent_node(inputs=('samples', 'context_samples'), outputs=(), prefix='VAE Decode VTS (Enhanced)')
+class VTS_VAEDecodeEnhanced(VTS_VAEDecodeTiled):
+    @classmethod
+    def INPUT_TYPES(cls):
+        inputs = super().INPUT_TYPES()
+        for name in ('tile_size_x', 'tile_size_y', 'temporal_size'):
+            inputs['required'][name][1]['min'] = 0
+        inputs['required']['tile_size_x'][1]['tooltip'] = 'Pixels. Set either spatial size to zero to disable spatial tiling.'
+        inputs['required']['tile_size_y'][1]['tooltip'] = 'Pixels. Set either spatial size to zero to disable spatial tiling.'
+        inputs['required']['temporal_size'][1]['tooltip'] = 'Frames. Zero disables temporal tiling.'
+        inputs['optional'] = {
+            'fast_vae_name': (['None', *folder_paths.get_filename_list('vae')], {'default': 'None', 'tooltip': 'Optional Open-H3 fast decoder weights. Tiles use this decoder throughout.'}),
+            'fast_vae_keep_loaded': ('BOOLEAN', {'default': False}),
+            'relayvsr_model': ('MODEL',), 'relayvsr_vae': ('VAE',),
+            'relayvsr_seed': ('INT', {'default': 0, 'min': 0, 'max': 0xffffffffffffffff, 'control_after_generate': True}),
+            'relayvsr_detail': ('FLOAT', {'default': 0.0, 'min': 0.0, 'max': 1.0, 'step': 0.01}),
+            'context_samples': ('LATENT',),
+            'context_source': (CONTEXT_SOURCES, {'default': 'None'}),
+            'context_length': (['22', '5', '39', '56'], {'default': '22'}),
+            'enable_merserk': ('BOOLEAN', {'default': False}),
+        }
+        controls = _merserk_inputs()
+        controls.pop('enable_frame_interpolation', None)
+        controls['interpolation_multiplier'] = ([1, 2, 3, 4, 8], {'default': 1, 'tooltip': '1 disables interpolation; higher values insert frames.'})
+        inputs['optional'].update({'merserk_' + name: spec for name, spec in controls.items()})
+        inputs['optional'].update(context_controls('VAE Decode VTS (Enhanced)'))
+        return inputs
+
+    RETURN_TYPES = ('IMAGE', 'VTS_H3_VIDEO_CONTEXT', 'INT')
+    RETURN_NAMES = ('image', 'corrected_video_context', 'actual_interpolation_multiplier')
+    DESCRIPTION = 'Decode with independent spatial and temporal tiling, optional RelayVSR and Merserk, and an optional H3 continuation context.'
+
+    def decode(self, vae, samples, tile_size_x=512, tile_size_y=512, overlap=64,
+               temporal_size=64, temporal_overlap=8, fast_vae_name='None', fast_vae_keep_loaded=False,
+               relayvsr_model=None, relayvsr_vae=None, relayvsr_seed=0, relayvsr_detail=0.0,
+               context_samples=None, context_source='None', context_length='22', enable_merserk=False,
+               context_return_type='Tensor', context_output_dir='./tmp/disklatents',
+               context_prefix='VAE_Decode_VTS_(Enhanced)', context_start_sequence=0,
+               context_compression_level=3, **kwargs):
+        options = {name: kwargs.pop('merserk_' + name) for name in _merserk_inputs() if 'merserk_' + name in kwargs}
+        multiplier = int(options.pop('interpolation_multiplier', 1))
+        if multiplier not in (1, 2, 3, 4, 8):
+            raise ValueError('Merserk interpolation multiplier must be 1, 2, 3, 4 or 8.')
+        options['enable_frame_interpolation'] = multiplier > 1
+        options['interpolation_multiplier'] = max(2, multiplier)
+        kwargs = ensure_image_output_defaults(kwargs)
+        latent = samples['samples']
+        if getattr(latent, 'is_nested', False):
+            latent = latent.unbind()[0]
+        if not isinstance(latent, torch.Tensor) or latent.ndim not in (4, 5):
+            raise ValueError('Expected image or video latent tensor.')
+        fast = fast_vae_name != 'None'
+        previous_ref = getattr(self, '_fast_model_ref', None)
+        previous = previous_ref() if previous_ref else None
+        model = None
+        if fast:
+            if latent.ndim != 5 or latent.shape[1] != 24:
+                raise ValueError('Fast H3 requires H3 video latent [B,24,T,H,W].')
+            decoder_class = _fast_decoder_class()
+            path = folder_paths.get_full_path_or_raise('vae', fast_vae_name)
+            key = (path, os.path.getmtime(path))
+            if previous is not None and key != getattr(self, '_fast_model_key', None):
+                _offload_fast_model(previous)
+            model = sys.modules[decoder_class.__module__]._fast_vae(path)
+            self._fast_model_ref, self._fast_model_key = weakref.ref(model), key
+            decoder = decoder_class()
+            # No connected VAE here: upstream otherwise silently changes backend on OOM.
+            decode_piece = lambda piece: decoder.decode({'samples': piece}, fast_vae_name, True, vae=None)[0]
+        else:
+            if previous is not None:
+                _offload_fast_model(previous)
+            self._fast_model_ref, self._fast_model_key = None, None
+            decode_piece = vae.decode
+        try:
+            images = _decode_tiles(vae, latent, decode_piece, tile_size_x, tile_size_y, overlap, temporal_size, temporal_overlap, fast)
+        finally:
+            if model is not None and not fast_vae_keep_loaded:
+                _offload_fast_model(model)
+        if context_source not in CONTEXT_SOURCES:
+            raise ValueError('Unknown context source: %s.' % context_source)
+        has_context = context_source != 'None'
+        provided = context_source == 'Provided context samples'
+        merserk_context = context_source.startswith('Merserk —')
+        if merserk_context and not enable_merserk:
+            raise ValueError('Merserk context requires Merserk to be enabled.')
+        if context_source == 'Merserk — interpolated frames' and multiplier == 1:
+            raise ValueError('Interpolated context requires an interpolation multiplier greater than 1.')
+        context = context_images = None
+        if has_context:
+            if str(context_length) not in ('5', '22', '39', '56'):
+                raise ValueError('H3 context length must be 5, 22, 39 or 56.')
+            if provided and context_samples is None:
+                raise ValueError('Provided context samples requires context_samples.')
+            video = _context_video(context_samples if provided else samples)
+            target = _context_video(context_samples) if context_samples is not None else video
+            source_frames = _pixel_frames(int(video.shape[2]))
+            frame_count = _context_length(int(context_length), source_frames)
+            if provided:
+                start = int(video.shape[2]) - _steps_for_frames(frame_count)
+                if start % len(FRAME_PER_TOKEN):
+                    raise ValueError('Provided H3 context tail must start on the native temporal cycle.')
+                context = {'video': video[:, :, start:].detach().clone(), 'frame_count': frame_count, 'source_frames': source_frames}
+            elif images.shape != (source_frames, video.shape[3] * 16, video.shape[4] * 16, 3):
+                raise ValueError('H3 frames must match the source latent frame count and resolution.')
+            elif context_source == 'Decoded frames (before RelayVSR)':
+                context_images = images[-frame_count:].clone()
+        skip_reasons = []
+        if relayvsr_detail == 0:
+            skip_reasons.append('detail is zero')
+        if relayvsr_model is None:
+            skip_reasons.append('MODEL is missing')
+        if relayvsr_vae is None:
+            skip_reasons.append('VAE is missing')
+        if skip_reasons:
+            LOG.info('VTS Enhanced: skipping RelayVSR (%s).', ', '.join(skip_reasons))
+        else:
+            import nodes
+            from comfy_extras.nodes_wan import RelayVSRConditioning, VSRDecode
+            positive, vsr_latent = RelayVSRConditioning.execute(relayvsr_model, images)
+            sampled, = nodes.KSampler().sample(relayvsr_model, relayvsr_seed, 1, 1.0, 'euler', 'simple', positive, positive, vsr_latent, denoise=1.0)
+            images, = VSRDecode.execute(relayvsr_vae, sampled, images, relayvsr_detail)
+        if context_source == 'Processed frames (before Merserk)':
+            context_images = images[-frame_count:].clone()
+        actual = 1
+        if enable_merserk:
+            original_count = len(images)
+            model_management.throw_exception_if_processing_interrupted()
+            images, = VTSMerserkTemporalEnhance().enhance(images, return_type='Tensor', **options)
+            if len(images) != original_count:
+                if original_count <= 1 or len(images) < original_count:
+                    raise ValueError('Merserk returned an inconsistent frame count.')
+                actual, remainder = divmod(len(images) - 1, original_count - 1)
+                if remainder:
+                    raise ValueError('Merserk returned an inconsistent frame count.')
+        if has_context and not provided:
+            if merserk_context:
+                stride = actual if context_source == 'Merserk — original frames' else 1
+                context_images = images[::stride][-frame_count:].clone()
+            if len(context_images) != frame_count:
+                raise ValueError('Selected context source has too few frames.')
+            if context_images.shape[1:3] != (target.shape[3] * 16, target.shape[4] * 16):
+                context_images = _resize(context_images, target.shape[4] * 16, target.shape[3] * 16)
+            model_management.throw_exception_if_processing_interrupted()
+            encoded = vae.encode(context_images)
+            expected = (1, 24, _steps_for_frames(frame_count), *target.shape[3:])
+            if not isinstance(encoded, torch.Tensor) or tuple(encoded.shape) != expected:
+                raise ValueError('H3 VAE context encoding must produce latent shape %s.' % (expected,))
+            context = {'video': encoded.detach().clone(), 'frame_count': frame_count, 'source_frames': source_frames}
+        context = store_context(context, context_return_type, context_output_dir, context_prefix, context_start_sequence, context_compression_level)
+        if kwargs['return_type'] == 'Tensor':
+            return images, context, actual
+        prefix, start = resolve_list_mapped_output_identity(kwargs['prefix'], kwargs['start_sequence'])
+        paths = save_images(image=images, prefix=prefix, start_sequence=start, output_dir=kwargs['output_dir'], format=kwargs['format'], num_workers=kwargs['num_workers'], compression_level=kwargs['compression_level'], quality=kwargs['quality'])
+        result = DiskImage(prefix=prefix, start_sequence=start, number_of_images=len(paths), output_dir=kwargs['output_dir'], format=kwargs['format'], image=images, compression_level=kwargs['compression_level'], quality=kwargs['quality'])
+        model_management.soft_empty_cache()
+        return result, context, actual
+
+
+NODE_CLASS_MAPPINGS = {'VTS VAE Decode Enhanced': VTS_VAEDecodeEnhanced}
+NODE_DISPLAY_NAME_MAPPINGS = {'VTS VAE Decode Enhanced': 'VAE Decode VTS (Enhanced)'}
