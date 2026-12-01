@@ -151,10 +151,11 @@ class VTS_VAEDecodeTiledColourMatch(VTS_VAEDecodeTiled):
         inputs['optional'].update(context_controls('VAE Decode VTS (Tiled + Colour Match)'))
         return inputs
 
-    RETURN_TYPES = ("IMAGE", "VTS_H3_VIDEO_CONTEXT")
-    RETURN_NAMES = ("image", "corrected_video_context")
+    RETURN_TYPES = ("IMAGE", "VTS_H3_VIDEO_CONTEXT", "INT")
+    RETURN_NAMES = ("image", "corrected_video_context", "actual_interpolation_multiplier")
     OUTPUT_TOOLTIPS = ("Decoded images, using the independent image output settings.",
-                       "Corrected H3 video latent tail and frame metadata. Tensor or DiskLatent according to context_return_type; None when Context Source is None.")
+                       "Corrected H3 video latent tail and frame metadata. Tensor or DiskLatent according to context_return_type; None when Context Source is None.",
+                       "Actual frame interpolation factor, or 1 when the frame count does not increase.")
     DESCRIPTION = (
         "Tiled VAE decode with optional reference colour correction. Uses weighted "
         "colour matching, reference white balance, brightness and contrast, in that "
@@ -240,7 +241,7 @@ class VTS_VAEDecodeTiledColourMatch(VTS_VAEDecodeTiled):
         bypass_correction = color_ref is None or overall_weight == 0 or not any(
             (color_match_weight, white_balance_weight, brightness_weight, contrast_weight))
         if bypass_correction and not has_context and not enable_merserk:
-            return (*super().decode(decode_vae, samples, **decode_args, **kwargs), None)
+            return (*super().decode(decode_vae, samples, **decode_args, **kwargs), None, 1)
 
         context = None
         context_images = None
@@ -285,15 +286,22 @@ class VTS_VAEDecodeTiledColourMatch(VTS_VAEDecodeTiled):
         if context_source == "Colour-corrected frames":
             context_images = images[-frame_count:].clone()
 
+        actual_interpolation_multiplier = 1
         if enable_merserk:
+            input_count = len(images)
             model_management.throw_exception_if_processing_interrupted()
             images, = VTSMerserkTemporalEnhance().enhance(images, return_type="Tensor", **merserk_options)
+            output_count = len(images)
+            if output_count != input_count:
+                if input_count <= 1 or output_count < input_count:
+                    raise ValueError("Merserk returned an inconsistent frame count.")
+                actual_interpolation_multiplier, remainder = divmod(output_count - 1, input_count - 1)
+                if remainder:
+                    raise ValueError("Merserk returned an inconsistent frame count.")
 
         if has_context and not provided_context:
             if merserk_context:
-                stride = (merserk_options.get("interpolation_multiplier", 2)
-                          if merserk_options.get("enable_frame_interpolation", False)
-                          and context_source == "Merserk — original frames" else 1)
+                stride = actual_interpolation_multiplier if context_source == "Merserk — original frames" else 1
                 context_images = images[::stride][-frame_count:].clone()
             if len(context_images) != frame_count:
                 raise ValueError("Selected context source has fewer frames than the requested H3 tail.")
@@ -313,7 +321,7 @@ class VTS_VAEDecodeTiledColourMatch(VTS_VAEDecodeTiled):
                                 context_start_sequence, context_compression_level)
 
         if kwargs["return_type"] == "Tensor":
-            return images, context
+            return images, context, actual_interpolation_multiplier
         prefix, start = resolve_list_mapped_output_identity(kwargs["prefix"], kwargs["start_sequence"])
         save_images(image=images, prefix=prefix, start_sequence=start,
                     output_dir=kwargs["output_dir"], format=kwargs["format"],
@@ -324,7 +332,7 @@ class VTS_VAEDecodeTiledColourMatch(VTS_VAEDecodeTiled):
                            compression_level=kwargs["compression_level"], quality=kwargs["quality"])
         del images
         model_management.soft_empty_cache()
-        return result, context
+        return result, context, actual_interpolation_multiplier
 
 
 NODE_CLASS_MAPPINGS = {"VTS VAE Decode Tiled Colour Match": VTS_VAEDecodeTiledColourMatch}

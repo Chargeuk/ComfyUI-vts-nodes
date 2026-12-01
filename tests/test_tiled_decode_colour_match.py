@@ -234,7 +234,7 @@ class DecodeIntegrationTests(unittest.TestCase):
         self.assertEqual(base["required"], new["required"])
         self.assertIn("color_ref", new["optional"])
         self.assertEqual(NODE.VTS_VAEDecodeTiledColourMatch.RETURN_TYPES,
-                         ("IMAGE", "VTS_H3_VIDEO_CONTEXT"))
+                         ("IMAGE", "VTS_H3_VIDEO_CONTEXT", "INT"))
         self.assertEqual(new["optional"]["context_source"][1]["default"], "None")
         self.assertIn("context_samples", new["optional"])
         self.assertNotIn("encode_corrected_context", new["optional"])
@@ -245,7 +245,7 @@ class DecodeIntegrationTests(unittest.TestCase):
         vae = FakeVAE(frames())
         node = NODE.VTS_VAEDecodeTiledColourMatch()
         expected, = NODE.VTS_VAEDecodeTiled().decode(vae, latent, return_type="Tensor")
-        output, context = node.decode(vae, latent, color_ref=None, return_type="Tensor")
+        output, context, _ = node.decode(vae, latent, color_ref=None, return_type="Tensor")
         self.assertIsNone(context)
         self.assertTrue(torch.equal(output, expected))
         self.assertIs(vae.calls[-1][0], video)
@@ -255,11 +255,11 @@ class DecodeIntegrationTests(unittest.TestCase):
         image, reference = frames(2), frames(1) * 0.8
         latent = {"samples": torch.zeros(1, 4, 4, 4)}
         node = NODE.VTS_VAEDecodeTiledColourMatch()
-        expected, context = node.decode(FakeVAE(image), latent, color_ref=reference, return_type="Tensor")
+        expected, context, _ = node.decode(FakeVAE(image), latent, color_ref=reference, return_type="Tensor")
         self.assertIsNone(context)
         with tempfile.TemporaryDirectory() as directory:
             with CurrentNodeContext("test", "decode", 3):
-                disk, context = node.decode(FakeVAE(image), latent, color_ref=reference,
+                disk, context, _ = node.decode(FakeVAE(image), latent, color_ref=reference,
                                     return_type="DiskImage", output_dir=directory,
                                     prefix="clip", start_sequence=12, format="png", num_workers=1)
             self.assertEqual(disk.prefix, "clip_list_000003")
@@ -289,7 +289,7 @@ class CorrectedContextTests(unittest.TestCase):
         for requested, count in (("5", 5), ("22", 22), ("39", 39), ("56", 39)):
             vae = FakeVAE(self.image)
             vae.encode = self.encoder
-            output, context = self.node.decode(
+            output, context, _ = self.node.decode(
                 vae, self.source, color_ref=self.image[:1] * 0.7,
                 return_type="Tensor", encode_corrected_context=True, context_length=requested)
             torch.testing.assert_close(self.encoded_input, output[-count:], rtol=0, atol=0)
@@ -310,7 +310,7 @@ class CorrectedContextTests(unittest.TestCase):
                          {"color_ref": object(), "color_match_weight": 0}):
             vae = FakeVAE(self.image)
             vae.encode = self.encoder
-            output, context = self.node.decode(vae, self.source, return_type="Tensor",
+            output, context, _ = self.node.decode(vae, self.source, return_type="Tensor",
                 encode_corrected_context=True, **settings)
             torch.testing.assert_close(output, self.image, rtol=0, atol=0)
             torch.testing.assert_close(self.encoded_input, self.image[-22:], rtol=0, atol=0)
@@ -323,7 +323,7 @@ class CorrectedContextTests(unittest.TestCase):
             source = {"samples": torch.zeros(1, 24, source_steps, 2, 2)}
             vae = FakeVAE(image)
             vae.encode = self.encoder
-            _, context = self.node.decode(vae, source, return_type="Tensor",
+            _, context, _ = self.node.decode(vae, source, return_type="Tensor",
                 encode_corrected_context=True, context_length="56")
             self.assertEqual(len(self.encoded_input), count)
             self.assertEqual(context["frame_count"], count)
@@ -334,7 +334,7 @@ class CorrectedContextTests(unittest.TestCase):
         vae.encode = self.encoder
         with tempfile.TemporaryDirectory() as directory:
             with patch.object(NODE.DiskImage, "materialize", side_effect=AssertionError("disk read")):
-                disk, context = self.node.decode(vae, self.source, return_type="DiskImage",
+                disk, context, _ = self.node.decode(vae, self.source, return_type="DiskImage",
                     output_dir=directory, prefix="context", format="png", num_workers=1,
                     encode_corrected_context=True)
             self.assertEqual(disk.number_of_images, 39)
@@ -359,7 +359,7 @@ class CorrectedContextTests(unittest.TestCase):
         from VTS_H3LoopContext import VTS_H3PrepareLoopContext, VTS_H3ApplyLoopContext
         vae = FakeVAE(self.image)
         vae.encode = self.encoder
-        _, replacement = self.node.decode(vae, self.source, return_type="Tensor",
+        _, replacement, _ = self.node.decode(vae, self.source, return_type="Tensor",
             encode_corrected_context=True, color_ref=self.image[:1] * 0.8)
         prepare = VTS_H3PrepareLoopContext()
         original, = prepare.execute(self.source)
@@ -424,25 +424,57 @@ class MerserkDecodeTests(unittest.TestCase):
     def test_master_off_preserves_images_and_context_and_ignores_merserk_settings(self):
         with patch.object(NODE.VTSMerserkTemporalEnhance, "enhance", side_effect=AssertionError("remote call")):
             for encode in (False, True):
-                output, context = self.node.decode(self.vae, self.source, return_type="Tensor",
+                output, context, actual = self.node.decode(self.vae, self.source, return_type="Tensor",
                     encode_corrected_context=encode, use_merserk_for_context=True,
                     context_frame_selection="ignored", merserk_enable_frame_interpolation=True,
                     merserk_interpolation_multiplier=999, merserk_server_url="invalid")
                 torch.testing.assert_close(output, self.image, rtol=0, atol=0)
+                self.assertEqual(actual, 1)
                 if encode:
                     torch.testing.assert_close(self.encoded_input, self.image, rtol=0, atol=0)
                 else:
                     self.assertIsNone(context)
 
+    def test_actual_interpolation_multiplier_uses_observed_counts(self):
+        def enhance_with_four(images, **options):
+            return self.enhance(images, **dict(options, interpolation_multiplier=4))
+
+        with patch.object(NODE.VTSMerserkTemporalEnhance, "enhance", side_effect=enhance_with_four):
+            output, context, actual = self.node.decode(
+                self.vae, self.source, return_type="Tensor", enable_merserk=True,
+                context_source="Merserk — original frames",
+                merserk_enable_frame_interpolation=True, merserk_interpolation_multiplier=2)
+        self.assertEqual(len(output), 17)
+        self.assertEqual(actual, 4)
+        self.assertEqual(context["frame_count"], 5)
+        torch.testing.assert_close(self.encoded_input[:, 0, 0], output[::4, 0, 0], atol=1/255, rtol=0)
+
+    def test_actual_interpolation_multiplier_no_increase_and_invalid_counts(self):
+        for count, requested in ((5, False), (5, True), (1, True)):
+            with self.subTest(count=count, requested=requested):
+                vae = FakeVAE(self.image[:count])
+                with patch.object(NODE.VTSMerserkTemporalEnhance, "enhance",
+                                  side_effect=lambda images, **kw: (images,)):
+                    _, _, actual = self.node.decode(
+                        vae, self.source, return_type="Tensor", enable_merserk=True,
+                        merserk_enable_frame_interpolation=requested)
+                self.assertEqual(actual, 1)
+        for count in (4, 6):
+            with self.subTest(output_count=count), patch.object(
+                    NODE.VTSMerserkTemporalEnhance, "enhance",
+                    return_value=(torch.zeros(count, 32, 32, 3),)):
+                with self.assertRaisesRegex(ValueError, "inconsistent frame count"):
+                    self.node.decode(self.vae, self.source, return_type="Tensor", enable_merserk=True)
+
     def test_colour_correction_precedes_merserk_and_all_controls_are_forwarded(self):
         ref = torch.full_like(self.image[:1], 0.3)
-        corrected, _ = self.node.decode(self.vae, self.source, color_ref=ref, return_type="Tensor")
+        corrected, _, _ = self.node.decode(self.vae, self.source, color_ref=ref, return_type="Tensor")
         options = {name: spec[1].get("default", spec[0][0] if isinstance(spec[0], list) else None)
                    for name, spec in NODE._merserk_inputs().items()}
         options.update(server_url="http://test:7865", nr_passes=3, skin_structure_strength=1.5,
                        automatic_mask=True, enable_frame_interpolation=True, interpolation_multiplier=4)
         with patch.object(NODE.VTSMerserkTemporalEnhance, "enhance", side_effect=self.enhance):
-            output, context = self.node.decode(self.vae, self.source, color_ref=ref,
+            output, context, _ = self.node.decode(self.vae, self.source, color_ref=ref,
                 enable_merserk=True, return_type="Tensor",
                 **{"merserk_" + name: value for name, value in options.items()})
         torch.testing.assert_close(self.sent, corrected, rtol=0, atol=0)
@@ -453,7 +485,7 @@ class MerserkDecodeTests(unittest.TestCase):
 
     def test_context_can_exclude_merserk_even_when_output_is_scaled_and_interpolated(self):
         with patch.object(NODE.VTSMerserkTemporalEnhance, "enhance", side_effect=self.enhance):
-            output, context = self.node.decode(self.vae, self.source, return_type="Tensor",
+            output, context, _ = self.node.decode(self.vae, self.source, return_type="Tensor",
                 enable_merserk=True, encode_corrected_context=True,
                 merserk_enable_frame_interpolation=True, merserk_interpolation_multiplier=4,
                 context_frame_selection="Interpolated")
@@ -468,7 +500,7 @@ class MerserkDecodeTests(unittest.TestCase):
             for selection in ("Original", "Interpolated"):
                 with self.subTest(multiplier=multiplier, selection=selection):
                     with patch.object(NODE.VTSMerserkTemporalEnhance, "enhance", side_effect=self.enhance):
-                        output, context = self.node.decode(self.vae, self.source, return_type="Tensor",
+                        output, context, _ = self.node.decode(self.vae, self.source, return_type="Tensor",
                             enable_merserk=True, encode_corrected_context=True, use_merserk_for_context=True,
                             context_frame_selection=selection, merserk_enable_frame_interpolation=True,
                             merserk_interpolation_multiplier=multiplier)
@@ -489,7 +521,7 @@ class MerserkDecodeTests(unittest.TestCase):
             for interpolate in (False, True):
                 for selection in ("Original", "Interpolated"):
                     with patch.object(NODE.VTSMerserkTemporalEnhance, "enhance", side_effect=self.enhance):
-                        output, context = self.node.decode(FakeVAEWithEncode(self.image[:count], self.encoder),
+                        output, context, _ = self.node.decode(FakeVAEWithEncode(self.image[:count], self.encoder),
                             {"samples": torch.zeros(1, 24, steps, 2, 2)}, return_type="Tensor",
                             enable_merserk=True, encode_corrected_context=True, use_merserk_for_context=True,
                             context_frame_selection=selection, merserk_enable_frame_interpolation=interpolate)
@@ -508,7 +540,7 @@ class MerserkDecodeTests(unittest.TestCase):
                  patch.object(NODE.DiskImage, "materialize", side_effect=AssertionError("disk read")), \
                  patch.object(NODE, "save_images", side_effect=save), \
                  CurrentNodeContext("test", "decode", 2):
-                disk, context = self.node.decode(self.vae, self.source, return_type="DiskImage",
+                disk, context, actual = self.node.decode(self.vae, self.source, return_type="DiskImage",
                     enable_merserk=True, encode_corrected_context=True, use_merserk_for_context=True,
                     merserk_enable_frame_interpolation=True, output_dir=directory,
                     prefix="enhanced", start_sequence=12, format="jpg", quality=20, num_workers=1)
@@ -516,6 +548,7 @@ class MerserkDecodeTests(unittest.TestCase):
             self.assertEqual(len(list(Path(directory).glob("*.jpg"))), 9)
             self.assertTrue((Path(directory) / "enhanced_list_000002_000020.jpg").exists())
             self.assertEqual(disk.number_of_images, 9)
+            self.assertEqual(actual, 2)
             torch.testing.assert_close(self.encoded_input, self.image * 0.5 + 0.25, atol=1/255, rtol=0)
             self.assertEqual(context["frame_count"], 5)
 
@@ -531,10 +564,10 @@ class MerserkDecodeTests(unittest.TestCase):
 
     def test_real_client_local_resize_and_bypass_need_no_server(self):
         with patch("VTS_MerserkTemporalEnhance.connect", side_effect=AssertionError("network")):
-            output, context = self.node.decode(self.vae, self.source, enable_merserk=True,
+            output, context, _ = self.node.decode(self.vae, self.source, enable_merserk=True,
                 merserk_enable_scaling=False, merserk_enable_neural_rendering=False, return_type="Tensor")
             torch.testing.assert_close(output, self.image, rtol=0, atol=0)
-            output, context = self.node.decode(self.vae, self.source, enable_merserk=True,
+            output, context, _ = self.node.decode(self.vae, self.source, enable_merserk=True,
                 merserk_enable_neural_rendering=False, merserk_sizing_mode="Multiplier",
                 merserk_upscaling_factor=0.5, return_type="Tensor", encode_corrected_context=True,
                 use_merserk_for_context=True)
@@ -561,7 +594,7 @@ class ContextSourceTests(unittest.TestCase):
                     return images + 0.1
                 with patch.object(NODE, "correct_images", side_effect=correction), \
                      patch.object(NODE.VTSMerserkTemporalEnhance, "enhance", side_effect=self.enhance):
-                    output, context = self.node.decode(self.vae, self.source,
+                    output, context, _ = self.node.decode(self.vae, self.source,
                         color_ref=self.image[:1], enable_merserk=True, return_type="Tensor",
                         context_source=source, context_samples=target,
                         merserk_enable_frame_interpolation=True, merserk_interpolation_multiplier=2)
@@ -587,7 +620,7 @@ class ContextSourceTests(unittest.TestCase):
                 video = torch.arange(24 * steps * 3).reshape(1, 24, steps, 1, 3).float()
                 sample = {"samples": NestedTensor((video, torch.zeros(1, 32, 2, 40))) if nested else video}
                 self.vae.encode = lambda images: self.fail("Provided context must not encode")
-                output, context = self.node.decode(self.vae, self.source, return_type="Tensor",
+                output, context, _ = self.node.decode(self.vae, self.source, return_type="Tensor",
                     context_samples=sample, context_source="Provided context samples", context_length=requested)
                 torch.testing.assert_close(output, self.image, rtol=0, atol=0)
                 torch.testing.assert_close(context["video"], video[:, :, start:], rtol=0, atol=0)
@@ -603,7 +636,7 @@ class ContextSourceTests(unittest.TestCase):
             video = torch.rand(1, 24, 12, 1, 3)
             sample = save_latent({"samples": NestedTensor((video, torch.zeros(1, 32, 2, 40)))}, output_dir=directory)
             self.vae.encode = lambda images: self.fail("Provided context must not encode")
-            _, context = self.node.decode(self.vae, self.source, return_type="Tensor",
+            _, context, _ = self.node.decode(self.vae, self.source, return_type="Tensor",
                 context_samples=sample, context_source="Provided context samples", context_return_type="DiskLatent",
                 context_output_dir=directory, latent_device_policy="CPU")
             self.assertIsInstance(context["video"], DiskContextTensor)
@@ -626,7 +659,7 @@ class ContextSourceTests(unittest.TestCase):
 
     def test_explicit_none_wins_over_legacy_flags(self):
         self.vae.encode = lambda images: self.fail("Explicit None must not encode")
-        output, context = self.node.decode(self.vae, self.source, return_type="Tensor", context_source="None",
+        output, context, _ = self.node.decode(self.vae, self.source, return_type="Tensor", context_source="None",
             encode_corrected_context=True, use_merserk_for_context=True)
         self.assertIsNone(context)
         torch.testing.assert_close(output, self.image, rtol=0, atol=0)
@@ -659,7 +692,7 @@ class ContextSourceTests(unittest.TestCase):
         self.assertEqual(data["context_frame_selection"], ["Interpolated"])
         constants = {name: values[0] for name, values in data.items() if name not in ("samples", "vae")}
         with patch.object(NODE.VTSMerserkTemporalEnhance, "enhance", side_effect=self.enhance):
-            output, context = self.node.decode(self.vae, self.source, **constants)
+            output, context, _ = self.node.decode(self.vae, self.source, **constants)
         self.assertEqual(context["frame_count"], 5)
         torch.testing.assert_close(self.encoded_input[:, 0, 0], output[-5:, 0, 0], atol=1/255, rtol=0)
 
@@ -751,15 +784,15 @@ class FastDecodeTests(unittest.TestCase):
     def test_none_is_exact_and_does_not_resolve_optional_dependency(self):
         source = {"samples": torch.zeros(1, 4, 2, 2)}
         with patch.object(NODE, "_fast_decoder_class", side_effect=AssertionError("optional import")):
-            actual, context = self.node.decode(self.vae, source, return_type="Tensor")
+            actual, context, _ = self.node.decode(self.vae, source, return_type="Tensor")
         torch.testing.assert_close(actual, self.vae.image, rtol=0, atol=0)
         self.assertIsNone(context)
         self.assertEqual(len(self.vae.calls), 1)
         self.assertEqual(self.models, [])
 
     def test_fast_nested_success_has_no_added_tiling_and_uses_shared_cache(self):
-        first, context = self.decode()
-        second, _ = self.decode()
+        first, context, _ = self.decode()
+        second, _, _ = self.decode()
         torch.testing.assert_close(first, self.image, rtol=0, atol=0)
         torch.testing.assert_close(second, first, rtol=0, atol=0)
         self.assertIsNone(context)
@@ -808,7 +841,7 @@ class FastDecodeTests(unittest.TestCase):
                         self.assertEqual(self.models[-1].device, "cpu")
                         return original(video, **tiles)
                     with patch.object(self.vae, "decode_tiled", side_effect=tiled):
-                        output, _ = self.decode(fast_vae_keep_loaded=keep, tile_size_x=256,
+                        output, _, _ = self.decode(fast_vae_keep_loaded=keep, tile_size_x=256,
                             tile_size_y=384, overlap=0, temporal_size=32, temporal_overlap=0)
                     self.assertIs(self.vae.calls[-1][0], self.video)
                     self.assertEqual(self.vae.calls[-1][1],
@@ -863,7 +896,7 @@ class FastDecodeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory, \
              patch.object(NODE.VTSMerserkTemporalEnhance, "enhance", side_effect=enhance), \
              patch.object(NODE, "save_images", side_effect=save):
-            disk, context = self.node.decode(self.vae, self.samples, fast_vae_name="first.safetensors",
+            disk, context, _ = self.node.decode(self.vae, self.samples, fast_vae_name="first.safetensors",
                 color_ref=reference, enable_merserk=True, encode_corrected_context=True,
                 use_merserk_for_context=True, return_type="DiskImage", output_dir=directory,
                 prefix="fast", start_sequence=7, format="png", num_workers=1)
@@ -876,10 +909,11 @@ class FastDecodeTests(unittest.TestCase):
 
     def test_fast_early_bypass_disk_output_saves_once(self):
         with tempfile.TemporaryDirectory() as directory:
-            disk, context = self.node.decode(self.vae, self.samples, fast_vae_name="first.safetensors",
+            disk, context, actual = self.node.decode(self.vae, self.samples, fast_vae_name="first.safetensors",
                 return_type="DiskImage", output_dir=directory, prefix="fast", start_sequence=11,
                 format="png", num_workers=1)
             self.assertEqual(disk.number_of_images, 5)
+            self.assertEqual(actual, 1)
             self.assertEqual(sorted(path.name for path in Path(directory).glob("*.png")),
                              ["fast_%06d.png" % index for index in range(11, 16)])
             torch.testing.assert_close(disk.materialize(), self.image, atol=1/255, rtol=0)

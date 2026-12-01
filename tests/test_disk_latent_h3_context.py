@@ -67,7 +67,7 @@ class DiskH3ContextTests(unittest.TestCase):
         vae = colour.FakeVAE(images)
         vae.encode = lambda frames: frames.reshape(-1)[:24 * 7 * 4].reshape(1, 24, 7, 2, 2)
         node = colour.NODE.VTS_VAEDecodeTiledColourMatch()
-        output, corrected = node.decode(vae, source, encode_corrected_context=True,
+        output, corrected, _ = node.decode(vae, source, encode_corrected_context=True,
             context_return_type='DiskLatent', context_output_dir=self.temp.name, return_type='Tensor')
         self.assertIsInstance(corrected['video'], DiskContextTensor)
         self.assertEqual(corrected['source_frames'], 39)
@@ -106,7 +106,7 @@ class DiskH3ContextTests(unittest.TestCase):
 
     def test_disabled_context_creates_no_files_and_controls_have_tooltips(self):
         node = colour.NODE.VTS_VAEDecodeTiledColourMatch()
-        _, context = node.decode(colour.FakeVAE(torch.zeros(2, 8, 8, 3)), {'samples': torch.zeros(1, 4, 1, 1)},
+        _, context, _ = node.decode(colour.FakeVAE(torch.zeros(2, 8, 8, 3)), {'samples': torch.zeros(1, 4, 1, 1)},
                                  context_return_type='DiskLatent', context_output_dir=self.temp.name)
         self.assertIsNone(context)
         self.assertEqual(list(Path(self.temp.name).iterdir()), [])
