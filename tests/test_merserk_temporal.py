@@ -81,6 +81,65 @@ class TemporalNodeTests(unittest.TestCase):
         params=dict(enable_scaling=False,nr_passes=2,shimmer_suppression=.6)
         params.update(kwargs)
         return self.node.enhance(self.images,**params)[0]
+    def test_console_progress_counts_interpolated_frames_and_waits_for_remote(self):
+        class Bar:
+            instances=[]
+            def __init__(self, **kwargs):
+                self.options=kwargs; self.events=[]; self.closed=False
+                self.instances.append(self)
+            def update(self, n): self.events.append(('update', n))
+            def set_description(self, text): self.events.append(('description', text))
+            def close(self): self.closed=True
+        with patch.object(module, 'tqdm', Bar):
+            result=self.run_node(enable_frame_interpolation=True, interpolation_multiplier=3)
+        self.assertEqual(len(result), 7)
+        bar, = Bar.instances
+        self.assertEqual(bar.options, dict(total=7, unit='frame', desc='Merserk (waiting for first frame)'))
+        self.assertEqual(bar.events[0:2], [('update', 1), ('description', 'Merserk')])
+        self.assertEqual(sum(n for event,n in bar.events if event == 'update'), 7)
+        self.assertTrue(bar.closed)
+
+    def test_console_progress_retries_with_fresh_bar_and_closes_on_error(self):
+        class Bar:
+            instances=[]
+            def __init__(self, **kwargs):
+                self.options=kwargs; self.count=0; self.closed=False
+                self.instances.append(self)
+            def update(self, n): self.count+=n
+            def set_description(self, text): pass
+            def close(self): self.closed=True
+        Socket.recovery_failures=1
+        with patch.object(module, 'tqdm', Bar):
+            self.run_node(enable_frame_interpolation=True, interpolation_multiplier=2)
+        self.assertEqual([bar.count for bar in Bar.instances], [1, 5])
+        self.assertTrue(all(bar.closed for bar in Bar.instances))
+        self.assertTrue(all(bar.options['total'] == 5 for bar in Bar.instances))
+        Socket.instances=[]; Socket.recovery_failures=0; Socket.bad_index=True
+        with patch.object(module, 'tqdm', Bar), self.assertRaises(ValueError):
+            self.run_node()
+        self.assertEqual(Bar.instances[-1].count, 0)
+        self.assertTrue(Bar.instances[-1].closed)
+
+    def test_console_progress_local_reduction_and_bypass(self):
+        class Bar:
+            instances=[]
+            def __init__(self, **kwargs):
+                self.options=kwargs; self.count=0; self.descriptions=[]; self.closed=False
+                self.instances.append(self)
+            def update(self, n): self.count+=n
+            def set_description(self, text): self.descriptions.append(text)
+            def close(self): self.closed=True
+        with patch.object(module, 'tqdm', Bar):
+            self.run_node(enable_neural_rendering=False)
+            self.assertFalse(Bar.instances)
+            self.run_node(enable_neural_rendering=False, enable_scaling=True,
+                          sizing_mode='Multiplier', upscaling_factor=.5)
+        bar, = Bar.instances
+        self.assertEqual(bar.options['desc'], 'Merserk')
+        self.assertEqual(bar.count, 3)
+        self.assertFalse(bar.descriptions)
+        self.assertTrue(bar.closed)
+
     def test_worker_failure_replays_all_inputs_and_keeps_only_final_disk_outputs(self):
         Socket.recovery_failures=1
         with tempfile.TemporaryDirectory() as directory:

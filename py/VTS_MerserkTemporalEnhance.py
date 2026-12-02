@@ -15,6 +15,7 @@ from urllib.parse import urlsplit, urlunsplit
 import numpy as np
 import torch
 from PIL import Image
+from tqdm.auto import tqdm
 from websockets.sync.client import connect
 
 import folder_paths
@@ -209,6 +210,7 @@ class VTSMerserkTemporalEnhance(ScaleToMinDimensions):
                 raise ValueError("Neural output must be at least 64 per side and fit within 7680 by 4320 (either orientation).")
         saved_directory = None
         writer = None
+        console_progress = None
         pending = deque()
         success = False
         try:
@@ -222,6 +224,8 @@ class VTSMerserkTemporalEnhance(ScaleToMinDimensions):
             else:
                 output = torch.empty((output_count, th, tw, channels), dtype=torch.float32, device="cpu")
             progress = ProgressBar(output_count)
+            console_progress = tqdm(total=output_count, unit='frame',
+                                    desc='Merserk (waiting for first frame)' if remote else 'Merserk')
 
             def prepare(index):
                 model_management.throw_exception_if_processing_interrupted()
@@ -271,6 +275,9 @@ class VTSMerserkTemporalEnhance(ScaleToMinDimensions):
                 else:
                     output[index].copy_(torch.from_numpy(np.array(image, dtype=np.float32) / 255))
                 progress.update(1)
+                console_progress.update(1)
+                if remote and index == 0:
+                    console_progress.set_description('Merserk')
 
             if not remote:
                 for index in range(count):
@@ -369,6 +376,8 @@ class VTSMerserkTemporalEnhance(ScaleToMinDimensions):
             success = True
             return (output,)
         finally:
+            if console_progress is not None:
+                console_progress.close()
             if writer is not None:
                 writer.shutdown(wait=True)
             if saved_directory is not None and not success:
