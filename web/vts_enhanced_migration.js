@@ -1,0 +1,81 @@
+import { app } from "../../scripts/app.js";
+
+app.registerExtension({
+    name: "VTS.EnhancedDirectOutputMigration",
+    async beforeRegisterNodeDef(nodeType, nodeData) {
+        if (nodeData.name !== "VTS VAE Decode Enhanced") return;
+        const onCreated = nodeType.prototype.onNodeCreated;
+        nodeType.prototype.onNodeCreated = function () {
+            const result = onCreated?.apply(this, arguments);
+            this.vtsEnhancedDirectSchemaKnown = true;
+            this.vtsEnhancedDefaults = new Map((this.widgets ?? []).map(widget => [widget.name, widget.value]));
+            return result;
+        };
+        const onConfigure = nodeType.prototype.onConfigure;
+        nodeType.prototype.onConfigure = function (info) {
+            const result = onConfigure?.apply(this, arguments);
+            if (info.properties?.vts_enhanced_direct_schema) {
+                this.vtsEnhancedDirectSchemaKnown = true;
+                return result;
+            }
+            this.vtsEnhancedDirectSchemaKnown = false;
+            if (!Array.isArray(info.widgets_values)) return result;
+            const widgets = this.widgets ?? [];
+            const values = info.widgets_values;
+            const index = name => widgets.findIndex(widget => widget.name === name);
+            const direct = index("merserk_direct_disk_write");
+            const server = index("merserk_server_url");
+            const factor = index("merserk_upscaling_factor");
+            const sizing = index("merserk_sizing_mode");
+            const policy = index("latent_device_policy");
+            const device = index("latent_device");
+            if (direct < 0 || server !== direct + 1 || factor !== direct + 2 || sizing < factor
+                    || policy <= sizing || device !== policy + 1 || device !== widgets.length - 1
+                    || (values.length !== widgets.length - 1 && values.length !== widgets.length)) return result;
+            const linked = name => (info.inputs ?? []).some(input =>
+                (input.name === name || input.widget?.name === name) && input.link != null);
+            if (typeof values[direct] === "boolean"
+                    || values[direct] == null && linked("merserk_direct_disk_write")
+                       && typeof values[server] === "string") {
+                this.vtsEnhancedDirectSchemaKnown = true;
+                return result;
+            }
+            const old = name => values[index(name) - 1];
+            const oldServer = values[direct];
+            const isServer = typeof oldServer === "string" && oldServer.length > 0
+                || oldServer == null && linked("merserk_server_url");
+            const oldFactor = old("merserk_upscaling_factor");
+            const isFactor = typeof oldFactor === "number" && Number.isFinite(oldFactor)
+                || oldFactor == null && linked("merserk_upscaling_factor");
+            const oldSizing = old("merserk_sizing_mode");
+            const isSizing = ["Scale to Min", "Multiplier"].includes(oldSizing)
+                || oldSizing == null && linked("merserk_sizing_mode");
+            const oldPolicy = old("latent_device_policy");
+            const isPolicy = ["Original", "CPU", "Specified"].includes(oldPolicy)
+                || oldPolicy == null && linked("latent_device_policy");
+            const oldDevice = old("latent_device");
+            const isDevice = typeof oldDevice === "string" && oldDevice.length > 0
+                || oldDevice == null && linked("latent_device");
+            // A full-length old array can have one UI-padded final widget. Only
+            // discard it when it matches the old device or the new default.
+            const padded = values.length === widgets.length;
+            const padding = values[values.length - 1];
+            const validPadding = !padded || padding === oldDevice
+                || padding === this.vtsEnhancedDefaults?.get("latent_device");
+            if (!isServer || !isFactor || !isSizing || !isPolicy || !isDevice || !validPadding) return result;
+            // LiteGraph has already applied positional values. Restore the old
+            // suffix by the live widget order, including seed control widgets;
+            // linked inputs and their link IDs are left untouched.
+            this.vtsEnhancedDirectSchemaKnown = true;
+            widgets[direct].value = false;
+            for (let i = direct + 1; i < widgets.length; i++) widgets[i].value = values[i - 1];
+            return result;
+        };
+        const onSerialize = nodeType.prototype.onSerialize;
+        nodeType.prototype.onSerialize = function (info) {
+            const result = onSerialize?.apply(this, arguments);
+            if (this.vtsEnhancedDirectSchemaKnown) (info.properties ??= {}).vts_enhanced_direct_schema = 1;
+            return result;
+        };
+    },
+});
