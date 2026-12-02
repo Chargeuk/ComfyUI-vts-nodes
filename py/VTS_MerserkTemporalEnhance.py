@@ -11,7 +11,7 @@ import sys
 import tempfile
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from collections import deque
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
@@ -498,64 +498,126 @@ class VTSMerserkTemporalEnhance(ScaleToMinDimensions):
                     # Zero delegates backpressure to server queues and the websocket.
                     credits = threading.Semaphore(frame_limit) if frame_limit else None
                     stopped = threading.Event()
+                    upload_failure = []
 
                     def upload():
                         started = time.monotonic()
-                        totals = {'credit': 0.0, 'prepare': 0.0, 'png': 0.0, 'send': 0.0}
+                        totals = {'credit': 0.0, 'prepare': 0.0, 'png': 0.0, 'next_png_wait': 0.0, 'send': 0.0}
                         maxima = dict.fromkeys(totals, 0.0)
                         credit_count = total_bytes = 0
                         first_frame = 0.0
+                        stats_lock = threading.Lock()
+                        ready_frames = ready_bytes = peak_ready_frames = peak_ready_bytes = 0
+                        pending_png = deque()
 
                         def record(stage, start):
                             elapsed = time.monotonic() - start
-                            totals[stage] += elapsed
-                            maxima[stage] = max(maxima[stage], elapsed)
+                            with stats_lock:
+                                totals[stage] += elapsed
+                                maxima[stage] = max(maxima[stage], elapsed)
+
+                        def encode(index):
+                            nonlocal ready_frames, ready_bytes, peak_ready_frames, peak_ready_bytes
+                            stage_start = time.monotonic()
+                            image = prepare(index)
+                            record('prepare', stage_start)
+                            with image, io.BytesIO() as buffer:
+                                stage_start = time.monotonic()
+                                image.save(buffer, format='PNG', compress_level=1)
+                                png = buffer.getvalue()
+                                record('png', stage_start)
+                            # Account before publishing the future so the peak includes
+                            # concurrent completions, but excludes the sender's frame.
+                            with stats_lock:
+                                ready_frames += 1
+                                ready_bytes += len(png)
+                                peak_ready_frames = max(peak_ready_frames, ready_frames)
+                                peak_ready_bytes = max(peak_ready_bytes, ready_bytes)
+                            return png
+
+                        def check_failures():
+                            for future in pending_png:
+                                if future.done() and not future.cancelled():
+                                    error = future.exception()
+                                    if error is not None:
+                                        raise error
 
                         try:
-                            for index in range(count):
-                                if credits is not None:
-                                    stage_start = time.monotonic()
-                                    while not credits.acquire(timeout=.25):
+                            # Each reservation is made in ordinal order. At most three
+                            # futures exist beyond the frame currently owned by sender.
+                            with ThreadPoolExecutor(max_workers=2, thread_name_prefix='vts-temporal-png') as encoders:
+                                next_index = 0
+                                while next_index < min(count, 3):
+                                    pending_png.append(encoders.submit(encode, next_index))
+                                    next_index += 1
+                                try:
+                                    for index in range(count):
+                                        stage_start = time.monotonic()
+                                        while True:
+                                            if stopped.is_set(): return
+                                            check_failures()
+                                            try:
+                                                png = pending_png[0].result(timeout=.25)
+                                                break
+                                            except FutureTimeout:
+                                                continue
+                                        record('next_png_wait', stage_start)
+                                        if credits is not None:
+                                            stage_start = time.monotonic()
+                                            while not credits.acquire(timeout=.25):
+                                                if stopped.is_set(): return
+                                                check_failures()
+                                            record('credit', stage_start)
+                                            credit_count += 1
                                         if stopped.is_set(): return
-                                    record('credit', stage_start)
-                                    credit_count += 1
-                                if stopped.is_set(): return
-                                stage_start = time.monotonic()
-                                image = prepare(index)
-                                record('prepare', stage_start)
-                                with image, io.BytesIO() as buffer:
-                                    stage_start = time.monotonic()
-                                    image.save(buffer, format='PNG', compress_level=1)
-                                    png = buffer.getvalue()
-                                    record('png', stage_start)
-                                stage_start = time.monotonic()
-                                socket.send(json.dumps(dict(type='frame',index=index,bytes=len(png))))
-                                for offset in range(0,len(png),CHUNK_BYTES):
-                                    if stopped.is_set(): return
-                                    socket.send(png[offset:offset+CHUNK_BYTES])
-                                record('send', stage_start)
-                                total_bytes += len(png)
-                                if index == 0:
-                                    first_frame = time.monotonic() - started
-                                del png
+                                        check_failures()
+                                        # A frame waiting for credit still occupies its
+                                        # reservation; replace it only when sending.
+                                        pending_png.popleft()
+                                        with stats_lock:
+                                            ready_frames -= 1
+                                            ready_bytes -= len(png)
+                                        if next_index < count:
+                                            pending_png.append(encoders.submit(encode, next_index))
+                                            next_index += 1
+                                        stage_start = time.monotonic()
+                                        socket.send(json.dumps(dict(type='frame',index=index,bytes=len(png))))
+                                        for offset in range(0,len(png),CHUNK_BYTES):
+                                            if stopped.is_set(): return
+                                            socket.send(png[offset:offset+CHUNK_BYTES])
+                                        record('send', stage_start)
+                                        total_bytes += len(png)
+                                        if index == 0:
+                                            first_frame = time.monotonic() - started
+                                        del png
+                                finally:
+                                    for future in pending_png:
+                                        future.cancel()
+                                    pending_png.clear()
+                            if stopped.is_set(): return
                             end_start = time.monotonic()
                             socket.send(json.dumps(dict(type='end')))
                             end_elapsed = time.monotonic() - end_start
                             elapsed = time.monotonic() - started
-                            # Send call time includes any socket buffering or backpressure.
+                            # Worker totals sum concurrent work; send time includes socket backpressure.
                             LOG.info('Merserk upload complete: mode=%s frame_limit=%d frames=%d bytes=%d '
                                      'elapsed_s=%.3f MiB_per_s=%.3f setup_ready_s=%.3f first_frame_s=%.3f '
                                      'credit_count=%d credit_total_s=%.3f credit_max_s=%.3f '
                                      'prepare_total_s=%.3f prepare_max_s=%.3f '
                                      'png_total_s=%.3f png_max_s=%.3f '
+                                     'next_png_wait_total_s=%.3f next_png_wait_max_s=%.3f '
+                                     'peak_ready_frames=%d peak_ready_bytes=%d '
                                      'send_total_s=%.3f send_max_s=%.3f end_send_s=%.3f '
-                                     '(send time includes socket buffering/backpressure)',
+                                     '(prepare/png totals are worker-seconds; send time includes socket buffering/backpressure)',
                                      'direct' if direct_active else 'streamed', frame_limit, count, total_bytes,
                                      elapsed, total_bytes / (1024 * 1024) / elapsed if elapsed else 0.0,
                                      setup_elapsed, first_frame, credit_count, totals['credit'], maxima['credit'],
                                      totals['prepare'], maxima['prepare'], totals['png'], maxima['png'],
+                                     totals['next_png_wait'], maxima['next_png_wait'], peak_ready_frames, peak_ready_bytes,
                                      totals['send'], maxima['send'], end_elapsed)
-                        except BaseException:
+                        except BaseException as exc:
+                            # Publish the cause before waking a receiver blocked on the socket.
+                            upload_failure.append(exc)
                             socket.close()
                             raise
 
@@ -651,6 +713,10 @@ class VTSMerserkTemporalEnhance(ScaleToMinDimensions):
                                 (saved_directory / marker).unlink(missing_ok=True)
                             for ordinal in direct['tail_indices']:
                                 (saved_directory / f'.vts-context-{ordinal:06d}.png').unlink()
+                    except BaseException:
+                        if upload_failure:
+                            raise upload_failure[0]
+                        raise
                     finally:
                         stopped.set()
                         socket.close()

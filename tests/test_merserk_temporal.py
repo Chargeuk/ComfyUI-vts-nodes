@@ -619,3 +619,176 @@ class DirectOutputTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class ParallelUploadTests(unittest.TestCase):
+    def setUp(self):
+        self.node = module.VTSMerserkTemporalEnhance()
+        # Each frame has a distinct, exactly representable byte value.
+        self.images = torch.stack([torch.full((64, 64, 3), i / 255) for i in range(7)])
+        Socket.instances = []
+        DirectSocket.instances = []
+        DirectSocket.mismatch = DirectSocket.wrong_order = DirectSocket.missing_output = False
+        Socket.result_fields = DirectSocket.result_fields = {}
+
+    def test_out_of_order_encoding_preserves_png_bytes_and_order(self):
+        original_save = Image.Image.save
+        for direct in (False, True):
+            for limit in (0, 1):
+                for interpolate in (False, True):
+                    with self.subTest(direct=direct, limit=limit, interpolate=interpolate), tempfile.TemporaryDirectory() as directory:
+                        later_done = module.threading.Event()
+                        completion = []
+                        def save(image, fp, *args, **kwargs):
+                            if module.threading.current_thread().name.startswith('vts-temporal-png'):
+                                ordinal = image.getpixel((0, 0))[0]
+                                if ordinal == 0 and not later_done.wait(5):
+                                    raise AssertionError('later PNG did not finish')
+                                result = original_save(image, fp, *args, **kwargs)
+                                completion.append(ordinal)
+                                if ordinal == 1: later_done.set()
+                                return result
+                            return original_save(image, fp, *args, **kwargs)
+                        base = DirectSocket if direct else Socket
+                        class CaptureSocket(base):
+                            def __init__(self, *args, **kwargs):
+                                super().__init__(*args, **kwargs)
+                                self.payloads = []
+                                self.indices = []
+                            def send(self, data):
+                                if isinstance(data, str) and json.loads(data).get('type') == 'frame':
+                                    self.indices.append(json.loads(data)['index'])
+                                result = super().send(data)
+                                if isinstance(data, bytes) and len(self.data) == self.header['bytes']:
+                                    self.payloads.append(bytes(self.data))
+                                return result
+                        options = dict(enable_scaling=False, frame_limit=limit,
+                                       enable_frame_interpolation=interpolate)
+                        if direct:
+                            options.update(return_type='DiskImage', output_dir=directory,
+                                           _enhanced_output=True, _direct_disk_write=True)
+                        with patch.object(Image.Image, 'save', save), patch.object(module, 'connect', CaptureSocket),                              patch.object(module, '_windows_path', str), patch.object(module.LOG, 'info') as info:
+                            self.node.enhance(self.images, **options)
+                        connection = CaptureSocket.instances[-1]
+                        self.assertLess(completion.index(1), completion.index(0))
+                        self.assertEqual(connection.indices, list(range(len(self.images))))
+                        expected = []
+                        for frame in self.images:
+                            with Image.fromarray((frame * 255).round().byte().numpy()) as image, io.BytesIO() as buffer:
+                                original_save(image, buffer, format='PNG', compress_level=1)
+                                expected.append(buffer.getvalue())
+                        self.assertEqual(connection.payloads, expected)
+                        summaries = [c.args for c in info.call_args_list if c.args[0].startswith('Merserk upload complete:')]
+                        self.assertEqual(len(summaries), 1)
+                        line = summaries[0][0] % summaries[0][1:]
+                        self.assertIn('next_png_wait_total_s=', line)
+                        self.assertIn('prepare/png totals are worker-seconds', line)
+                        self.assertIn('peak_ready_frames=', line)
+
+    def test_credit_wait_reserves_only_three_lookahead_frames(self):
+        original_save = Image.Image.save
+        completed = []
+        full = module.threading.Event()
+        lock = module.threading.Lock()
+        def save(image, fp, *args, **kwargs):
+            result = original_save(image, fp, *args, **kwargs)
+            if module.threading.current_thread().name.startswith('vts-temporal-png'):
+                with lock:
+                    completed.append(image.getpixel((0, 0))[0])
+            return result
+        finished_count = [0]
+        class ObservedExecutor(module.ThreadPoolExecutor):
+            def submit(self, fn, *args, **kwargs):
+                future = super().submit(fn, *args, **kwargs)
+                if self._thread_name_prefix == 'vts-temporal-png':
+                    def finished(_):
+                        with lock:
+                            finished_count[0] += 1
+                            if finished_count[0] == 4: full.set()
+                    future.add_done_callback(finished)
+                return future
+        class GatedSocket(Socket):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.ready_read = False
+                self.observed = None
+            def recv(self, timeout=None):
+                if self.ready_read and self.observed is None:
+                    if not full.wait(5): raise AssertionError('lookahead did not fill')
+                    with lock: self.observed = list(completed)
+                self.ready_read = True
+                return super().recv(timeout)
+        with patch.object(Image.Image, 'save', save), patch.object(module, 'connect', GatedSocket),              patch.object(module, 'ThreadPoolExecutor', ObservedExecutor), patch.object(module.LOG, 'info') as info:
+            self.node.enhance(self.images, enable_scaling=False, frame_limit=1)
+        # Frame 0 was sent; frames 1-3 occupy the lookahead slots,
+        # including the next frame while it waits for credit.
+        self.assertEqual(sorted(GatedSocket.instances[-1].observed), [0, 1, 2, 3])
+        summary = next(c.args for c in info.call_args_list if c.args[0].startswith('Merserk upload complete:'))
+        line = summary[0] % summary[1:]
+        self.assertIn('peak_ready_frames=3', line)
+        self.assertNotIn('peak_ready_bytes=0', line)
+
+    def test_later_worker_failure_drains_and_never_completes(self):
+        original_save = Image.Image.save
+        active = set()
+        lock = module.threading.Lock()
+        later = module.threading.Event()
+        def save(image, fp, *args, **kwargs):
+            if not module.threading.current_thread().name.startswith('vts-temporal-png'):
+                return original_save(image, fp, *args, **kwargs)
+            ordinal = image.getpixel((0, 0))[0]
+            with lock: active.add(ordinal)
+            try:
+                if ordinal == 0 and not later.wait(5): raise AssertionError('later worker did not run')
+                if ordinal == 1:
+                    later.set()
+                    raise ValueError('PNG worker failed')
+                return original_save(image, fp, *args, **kwargs)
+            finally:
+                with lock: active.remove(ordinal)
+        with patch.object(Image.Image, 'save', save), patch.object(module, 'connect', Socket),              patch.object(module.LOG, 'info') as info:
+            with self.assertRaisesRegex(ValueError, 'PNG worker failed'):
+                self.node.enhance(self.images, enable_scaling=False, frame_limit=1)
+        self.assertFalse(active)
+        self.assertTrue(Socket.instances[-1].closed)
+        self.assertFalse(any(c.args[0].startswith('Merserk upload complete:') for c in info.call_args_list))
+
+    def test_receiver_cancellation_drains_running_encoders(self):
+        original_save = Image.Image.save
+        lock = module.threading.Lock()
+        both_started = module.threading.Event()
+        release = module.threading.Event()
+        active = set()
+        def save(image, fp, *args, **kwargs):
+            if not module.threading.current_thread().name.startswith('vts-temporal-png'):
+                return original_save(image, fp, *args, **kwargs)
+            ordinal = image.getpixel((0, 0))[0]
+            if ordinal not in (1, 2):
+                return original_save(image, fp, *args, **kwargs)
+            with lock:
+                active.add(ordinal)
+                if len(active) == 2: both_started.set()
+            try:
+                if not release.wait(5): raise AssertionError('receiver did not cancel')
+                return original_save(image, fp, *args, **kwargs)
+            finally:
+                with lock: active.remove(ordinal)
+        class CancelSocket(Socket):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.ready_read = False
+            def recv(self, timeout=None):
+                if self.ready_read:
+                    try:
+                        if not both_started.wait(5): raise AssertionError('workers did not start')
+                        raise ValueError('receiver cancelled')
+                    finally:
+                        release.set()
+                self.ready_read = True
+                return super().recv(timeout)
+        with patch.object(Image.Image, 'save', save), patch.object(module, 'connect', CancelSocket),              patch.object(module.LOG, 'info') as info:
+            with self.assertRaisesRegex(ValueError, 'receiver cancelled'):
+                self.node.enhance(self.images, enable_scaling=False, frame_limit=1)
+        self.assertFalse(active)
+        self.assertTrue(CancelSocket.instances[-1].closed)
+        self.assertFalse(any(c.args[0].startswith('Merserk upload complete:') for c in info.call_args_list))
