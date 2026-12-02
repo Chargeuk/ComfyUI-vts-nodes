@@ -209,6 +209,7 @@ class VTS_VAEDecodeEnhanced(VTS_VAEDecodeTiled):
         options.setdefault('server_url', 'http://127.0.0.1:7865')
         direct_disk_write = kwargs.pop('merserk_direct_disk_write', False)
         options['gpu_stabilization'] = kwargs.pop('merserk_gpu_stabilization', False)
+        options['frame_limit'] = kwargs.pop('merserk_frame_limit', 10)
         multiplier = int(options.pop('interpolation_multiplier', 1))
         if multiplier not in (1, 2, 3, 4, 8):
             raise ValueError('Merserk interpolation multiplier must be 1, 2, 3, 4 or 8.')
@@ -435,6 +436,8 @@ def _inputs_with_gpu_stabilization(cls):
     inputs = _enhanced_inputs(cls)
     inputs['optional']['merserk_gpu_stabilization'] = ('BOOLEAN', {
         'default': False, 'tooltip': 'Experimental: use GPU temporal stabilization when supported. Merserk falls back to CPU stabilization if unavailable.'})
+    inputs['optional']['merserk_frame_limit'] = ('INT', {
+        'default': 10, 'min': 0, 'tooltip': 'Maximum source frames in flight. 0 uses server and connection backpressure without a client frame limit.'})
     return inputs
 VTS_VAEDecodeEnhanced.INPUT_TYPES = _inputs_with_gpu_stabilization
 

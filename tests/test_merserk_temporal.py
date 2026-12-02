@@ -45,8 +45,10 @@ class Socket:
                 self.multiplier=value.get('interpolation_multiplier',1)
                 self.output_count=(value['frame_count']-1)*self.multiplier+1
                 self.sent=0
-                self.messages.put(json.dumps(dict(type='ready',version=value['version'],chunk_bytes=module.CHUNK_BYTES,
-                    output_count=self.output_count,width=value['target_width'],height=value['target_height'],channels=value['channels'], **self.ready_fields)))
+                ready = dict(type='ready',version=value['version'],chunk_bytes=module.CHUNK_BYTES,
+                    output_count=self.output_count,width=value['target_width'],height=value['target_height'],channels=value['channels'], frame_limit=value['frame_limit'])
+                ready.update(self.ready_fields)
+                self.messages.put(json.dumps(ready))
             elif value.get('type')=='frame':
                 self.header=value; self.data=bytearray()
             elif value.get('type')=='end':
@@ -84,6 +86,57 @@ class TemporalNodeTests(unittest.TestCase):
         params=dict(enable_scaling=False,nr_passes=2,shimmer_suppression=.6)
         params.update(kwargs)
         return self.node.enhance(self.images,**params)[0]
+    def test_frame_limit_confirmation_and_credits(self):
+        class GatedSocket(Socket):
+            target = 0
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.gate = module.threading.Event()
+                self.headers = 0
+                self.ready_read = False
+                self.observed = None
+            def send(self, data):
+                if isinstance(data, str) and json.loads(data).get('type') == 'frame':
+                    self.headers += 1
+                    if self.headers == self.target:
+                        self.gate.set()
+                return super().send(data)
+            def recv(self, timeout=None):
+                if self.ready_read and self.observed is None:
+                    if not self.gate.wait(5):
+                        raise AssertionError('uploader did not reach its requested frame limit')
+                    self.observed = self.headers
+                result = super().recv(timeout)
+                self.ready_read = True
+                return result
+
+        self.images = torch.rand(12, 64, 64, 3)
+        for limit in (2, 10, 0, 1000000):
+            with self.subTest(limit=limit), patch.object(module, 'connect', GatedSocket):
+                GatedSocket.target = min(limit or 12, 12)
+                self.run_node(frame_limit=limit)
+                connection = GatedSocket.instances[-1]
+                self.assertEqual(connection.setup['frame_limit'], limit)
+                self.assertEqual(connection.observed, GatedSocket.target)
+        self.run_node()
+        self.assertEqual(Socket.instances[-1].setup['frame_limit'], 10)
+
+    def test_frame_limit_must_be_confirmed_before_upload(self):
+        for response in (None, 2, True, '10'):
+            with self.subTest(response=response):
+                Socket.ready_fields = {'frame_limit': response}
+                with self.assertRaisesRegex(ValueError, 'did not confirm'):
+                    self.run_node(frame_limit=10)
+                self.assertEqual(Socket.instances[-1].frames, [])
+        Socket.ready_fields = {}
+        for invalid in (-1, True, 1.5):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, 'non-negative'):
+                self.run_node(frame_limit=invalid)
+
+    def test_local_bypass_does_not_connect(self):
+        self.run_node(enable_scaling=False, enable_neural_rendering=False, frame_limit=0)
+        self.assertEqual(Socket.instances, [])
+
     def test_console_progress_counts_interpolated_frames_and_waits_for_remote(self):
         class Bar:
             instances=[]
@@ -374,7 +427,7 @@ class DirectSocket(Socket):
             if value.get('type') == 'direct_confirm':
                 self.messages.put(json.dumps(dict(type='ready', version=3, chunk_bytes=module.CHUNK_BYTES,
                     output_count=self.output_count, width=self.setup['target_width'], height=self.setup['target_height'],
-                    channels=self.setup['channels'], direct_output=True)))
+                    channels=self.setup['channels'], direct_output=True, frame_limit=self.setup['frame_limit'])))
                 return
             if value.get('type') == 'end' and hasattr(self, 'direct'):
                 if self.missing_output:

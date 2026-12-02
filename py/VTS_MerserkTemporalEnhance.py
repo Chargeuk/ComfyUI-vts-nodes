@@ -236,7 +236,9 @@ class VTSMerserkTemporalEnhance(ScaleToMinDimensions):
                 format="png", quality=95, compression_level=1, prefix="frame",
                 start_sequence=0, num_workers=1, webp_lossless=True,
                 _frame_observer=None, _enhanced_output=False, _direct_disk_write=False,
-                _direct_tail_indices=None, gpu_stabilization=False):
+                _direct_tail_indices=None, gpu_stabilization=False, frame_limit=10):
+        if isinstance(frame_limit, bool) or not isinstance(frame_limit, int) or frame_limit < 0:
+            raise ValueError("Merserk frame limit must be a non-negative integer.")
         input_storage = return_type == "Input"
         if return_type == "Input":
             return_type = "DiskImage" if isinstance(images, DiskImage) else "Tensor"
@@ -434,7 +436,7 @@ class VTSMerserkTemporalEnhance(ScaleToMinDimensions):
                 setup = dict(version=2 if interpolate else 1, queue_status=True, width=upload_size[0], height=upload_size[1], target_width=tw,
                     target_height=th, channels=channels, frame_count=count, enable_neural_rendering=enable_neural_rendering,
                     vsr_quality={'Low':1,'Medium':2,'High':3,'Ultra':4}[vsr_quality],
-                    parameters=parameters, timeout_seconds=timeout_seconds)
+                    parameters=parameters, timeout_seconds=timeout_seconds, frame_limit=frame_limit)
                 if gpu_stabilization and enable_neural_rendering:
                     setup['gpu_stabilization'] = True
                 if interpolate:
@@ -452,6 +454,9 @@ class VTSMerserkTemporalEnhance(ScaleToMinDimensions):
                                     width=tw,height=th,channels=channels,chunk_bytes=CHUNK_BYTES)
                     if any(ready.get(k) != v for k,v in expected.items()) or (direct_active and ready.get('direct_output') is not True):
                         raise ValueError("Merserk does not support the expected temporal enhancement protocol.")
+                    # Never start uploading unless the server confirms the requested bound.
+                    if type(ready.get('frame_limit')) is not int or ready['frame_limit'] != frame_limit:
+                        raise ValueError('Merserk server did not confirm the requested frame limit; update the server.')
                     # The backend may change after the first processed frame.
                     last_stabilization = None
                     def log_stabilization(message):
@@ -468,13 +473,14 @@ class VTSMerserkTemporalEnhance(ScaleToMinDimensions):
                                      f' (fallback: {reason})' if reason else '')
                             last_stabilization = state
                     log_stabilization(ready)
-                    credits = threading.Semaphore(2)
+                    # Zero delegates backpressure to server queues and the websocket.
+                    credits = threading.Semaphore(frame_limit) if frame_limit else None
                     stopped = threading.Event()
 
                     def upload():
                         try:
                             for index in range(count):
-                                while not credits.acquire(timeout=.25):
+                                while credits is not None and not credits.acquire(timeout=.25):
                                     if stopped.is_set(): return
                                 if stopped.is_set(): return
                                 with prepare(index) as image, io.BytesIO() as buffer:
@@ -508,7 +514,7 @@ class VTSMerserkTemporalEnhance(ScaleToMinDimensions):
                                 if index == 0:
                                     console_progress.set_description('Merserk')
                                 index = written
-                                credits.release()
+                                if credits is not None: credits.release()
                         else:
                             for source_index in range(count):
                                 for _ in range(1 if source_index == 0 else multiplier):
@@ -539,7 +545,7 @@ class VTSMerserkTemporalEnhance(ScaleToMinDimensions):
                                     log_stabilization(frame_done)
                                     if any(frame_done.get(k) != v for k, v in dict(type='frame_done', index=source_index).items()):
                                         raise ValueError("Merserk returned an invalid interpolation interval.")
-                                credits.release()
+                                if credits is not None: credits.release()
                         sending.result()
                         done = self._message(socket,time.monotonic()+timeout_seconds)
                         log_stabilization(done)

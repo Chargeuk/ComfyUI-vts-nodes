@@ -64,7 +64,10 @@ class EnhancedTests(unittest.TestCase):
             self.assertIn(name, optional)
         self.assertEqual(optional['merserk_direct_disk_write'][1]['default'], False)
         self.assertEqual(optional['merserk_gpu_stabilization'][1]['default'], False)
-        self.assertEqual(list(optional)[-1], 'merserk_gpu_stabilization')
+        self.assertEqual(list(optional)[-2:], ['merserk_gpu_stabilization', 'merserk_frame_limit'])
+        self.assertEqual(optional['merserk_frame_limit'][1]['default'], 10)
+        self.assertEqual(optional['merserk_frame_limit'][1]['min'], 0)
+        self.assertNotIn('max', optional['merserk_frame_limit'][1])
         self.assertNotIn('gpu_stabilization', NODE.VTSMerserkTemporalEnhance.INPUT_TYPES()['optional'])
         self.assertEqual(optional['merserk_server_url'][1]['default'], 'http://127.0.0.1:7865')
         self.assertEqual(NODE.VTSMerserkTemporalEnhance.INPUT_TYPES()['required']['server_url'][1]['default'], 'http://192.168.1.1:7865')
@@ -175,9 +178,10 @@ class EnhancedTests(unittest.TestCase):
     def test_gpu_stabilization_is_forwarded_to_merserk(self):
         with patch.object(NODE.VTSMerserkTemporalEnhance, 'enhance', side_effect=lambda images, **kw: (images,)) as enhance:
             self.node.decode(self.vae, {'samples': self.z}, tile_size_x=0, tile_size_y=0,
-                             temporal_size=0, enable_merserk=True, merserk_gpu_stabilization=True,
+                             temporal_size=0, enable_merserk=True, merserk_gpu_stabilization=True, merserk_frame_limit=2,
                              return_type='Tensor')
         self.assertTrue(enhance.call_args.kwargs['gpu_stabilization'])
+        self.assertEqual(enhance.call_args.kwargs['frame_limit'], 2)
 
     def test_merserk_multiplier_scaling_only_enlarges_in_enhanced(self):
         cases = (
