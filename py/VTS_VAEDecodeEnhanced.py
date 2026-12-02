@@ -189,13 +189,21 @@ class VTS_VAEDecodeEnhanced(VTS_VAEDecodeTiled):
                                      'Values above 1 enlarge frames; 1 or below keeps the original size in this node.')
         controls['upscaling_factor'] = (factor_type, factor_options)
         controls.pop('enable_frame_interpolation', None)
+        controls.pop('enable_scaling', None)
+        controls.pop('enable_neural_rendering', None)
+        controls.pop('webp_lossless', None)  # Decoder quality owns lossless output on every disk route.
+        controls.pop('num_workers', None)  # The image output worker count owns disk writes.
+        modes, opts = controls['sizing_mode']
+        controls['sizing_mode'] = (['None', *modes], dict(opts, default='Scale to Min', tooltip='None skips scaling; neural rendering and interpolation remain independent.'))
+        styles, opts = controls['nr_style']
+        controls['nr_style'] = (['None', *styles], dict(opts, default='Default', tooltip='None skips neural rendering; scaling and interpolation remain independent.'))
         controls['interpolation_multiplier'] = ([1, 2, 3, 4, 8], {'default': 1, 'tooltip': '1 disables interpolation; higher values insert frames.'})
         inputs['optional'].update({'merserk_' + name: spec for name, spec in controls.items()})
         inputs['optional'].update(context_controls('VAE Decode VTS (Enhanced)'))
         return inputs
 
-    RETURN_TYPES = ('IMAGE', 'VTS_H3_VIDEO_CONTEXT', 'INT')
-    RETURN_NAMES = ('image', 'corrected_video_context', 'actual_interpolation_multiplier')
+    RETURN_TYPES = ('IMAGE', 'VTS_H3_VIDEO_CONTEXT', 'INT', 'VTS_VAE_DECODE_ENHANCED_SETTINGS')
+    RETURN_NAMES = ('image', 'corrected_video_context', 'actual_interpolation_multiplier', 'settings')
     DESCRIPTION = 'Decode with independent spatial and temporal tiling, optional RelayVSR and Merserk, and an optional H3 continuation context.'
 
     def decode(self, vae, samples, tile_size_x=512, tile_size_y=512, overlap=64,
@@ -204,9 +212,35 @@ class VTS_VAEDecodeEnhanced(VTS_VAEDecodeTiled):
                context_samples=None, context_source='None', context_length='22', enable_merserk=False,
                context_return_type='Tensor', context_output_dir='./tmp/disklatents',
                context_prefix='VAE_Decode_VTS_(Enhanced)', context_start_sequence=0,
-               context_compression_level=3, **kwargs):
+               context_compression_level=3, settings=None, **kwargs):
+        local = dict(tile_size_x=tile_size_x, tile_size_y=tile_size_y, overlap=overlap,
+                     temporal_size=temporal_size, temporal_overlap=temporal_overlap,
+                     fast_vae_keep_loaded=fast_vae_keep_loaded, relayvsr_detail=relayvsr_detail,
+                     context_source=context_source, context_length=context_length,
+                     enable_merserk=enable_merserk, context_compression_level=context_compression_level)
+        local.update(kwargs)
+        local.update(kwargs.pop('_shared_latent_controls', {}))
+        # Old API workflows can still supply the removed switches; a connected bundle wins.
+        if kwargs.pop('merserk_enable_scaling', True) is False:
+            local['merserk_sizing_mode'] = 'None'
+        if kwargs.pop('merserk_enable_neural_rendering', True) is False:
+            local['merserk_nr_style'] = 'None'
+        effective = _effective_settings(local, settings)
+        tile_size_x, tile_size_y, overlap = (effective[k] for k in ('tile_size_x', 'tile_size_y', 'overlap'))
+        temporal_size, temporal_overlap = (effective[k] for k in ('temporal_size', 'temporal_overlap'))
+        fast_vae_keep_loaded, relayvsr_detail = effective['fast_vae_keep_loaded'], effective['relayvsr_detail']
+        context_source, context_length = effective['context_source'], effective['context_length']
+        enable_merserk, context_compression_level = effective['enable_merserk'], effective['context_compression_level']
+        kwargs.update({k: v for k, v in effective.items() if k.startswith('merserk_') or k in ('format', 'quality', 'compression_level', 'num_workers')})
         options = {name: kwargs.pop('merserk_' + name) for name in _merserk_inputs() if 'merserk_' + name in kwargs}
         options.setdefault('server_url', 'http://127.0.0.1:7865')
+        options['enable_scaling'] = options.get('sizing_mode', 'Scale to Min') != 'None'
+        options['enable_neural_rendering'] = options.get('nr_style', 'Default') != 'None'
+        # The standalone node only accepts its own modes and styles.
+        if not options['enable_scaling']:
+            options['sizing_mode'] = 'Scale to Min'
+        if not options['enable_neural_rendering']:
+            options['nr_style'] = 'Default'
         direct_disk_write = kwargs.pop('merserk_direct_disk_write', False)
         options['gpu_stabilization'] = kwargs.pop('merserk_gpu_stabilization', False)
         options['gpu_interpolation_motion'] = kwargs.pop('merserk_gpu_interpolation_motion', False)
@@ -405,7 +439,7 @@ class VTS_VAEDecodeEnhanced(VTS_VAEDecodeTiled):
                 context = {'video': encoded.detach().clone(), 'frame_count': frame_count, 'source_frames': source_frames}
             context = store_context(context, context_return_type, context_output_dir, context_prefix, context_start_sequence, context_compression_level)
             if kwargs['return_type'] == 'Tensor':
-                return images, context, actual
+                return images, context, actual, effective
             if staged is not None:
                 # Publish only after context succeeds; each staged file stays on the same filesystem.
                 directory = kwargs['output_dir']
@@ -418,12 +452,12 @@ class VTS_VAEDecodeEnhanced(VTS_VAEDecodeTiled):
                 result.shape, result.dtype, result.ndim = staged.shape, staged.dtype, staged.ndim
                 DiskImage._saved_images.add(os.path.join(directory, f"{prefix}_\\d{{6}}\\.{kwargs['format']}"))
                 model_management.soft_empty_cache()
-                return result, context, actual
+                return result, context, actual, effective
             prefix, start = resolve_list_mapped_output_identity(kwargs['prefix'], kwargs['start_sequence'])
             paths = save_images(image=images, prefix=prefix, start_sequence=start, output_dir=kwargs['output_dir'], format=kwargs['format'], num_workers=kwargs['num_workers'], compression_level=kwargs['compression_level'], quality=kwargs['quality'])
             result = DiskImage(prefix=prefix, start_sequence=start, number_of_images=len(paths), output_dir=kwargs['output_dir'], format=kwargs['format'], image=images, compression_level=kwargs['compression_level'], quality=kwargs['quality'])
             model_management.soft_empty_cache()
-            return result, context, actual
+            return result, context, actual, effective
         finally:
             if staged is not None:
                 shutil.rmtree(staged.output_dir, ignore_errors=True)
@@ -441,8 +475,80 @@ def _inputs_with_gpu_stabilization(cls):
         'default': 10, 'min': 0, 'tooltip': 'Maximum source frames in flight. 0 uses server and connection backpressure without a client frame limit.'})
     inputs['optional']['merserk_gpu_interpolation_motion'] = ('BOOLEAN', {
         'default': False, 'tooltip': 'Experimental: request OpenCV OpenCL for interpolation motion estimation. OpenCV may fall back to CPU internally; this is separate from GPU stabilization.'})
+    inputs['optional']['settings'] = ('VTS_VAE_DECODE_ENHANCED_SETTINGS',)
     return inputs
 VTS_VAEDecodeEnhanced.INPUT_TYPES = _inputs_with_gpu_stabilization
 
-NODE_CLASS_MAPPINGS = {'VTS VAE Decode Enhanced': VTS_VAEDecodeEnhanced}
-NODE_DISPLAY_NAME_MAPPINGS = {'VTS VAE Decode Enhanced': 'VAE Decode VTS (Enhanced)'}
+# Only processing and encoding controls travel between nodes. In particular, model
+# selection, seeds, output destinations and storage types stay local.
+SHARED_SETTINGS = (
+    'tile_size_x', 'tile_size_y', 'overlap', 'temporal_size', 'temporal_overlap',
+    'fast_vae_keep_loaded', 'relayvsr_detail', 'context_source', 'context_length',
+    'context_compression_level', 'latent_device_policy', 'latent_device',
+    'enable_merserk', 'merserk_direct_disk_write', 'merserk_server_url',
+    'format', 'num_workers', 'compression_level', 'quality',
+    'merserk_upscaling_factor', 'merserk_nr_passes', 'merserk_nr_style', 'merserk_nr_intensity',
+    'merserk_local_tone_strength', 'merserk_local_structure_strength', 'merserk_skin_structure_strength',
+    'merserk_automatic_mask', 'merserk_nr_color_strength', 'merserk_tone_preservation',
+    'merserk_face_skin_protection', 'merserk_grain_preservation', 'merserk_shimmer_suppression',
+    'merserk_timeout_seconds', 'merserk_sizing_mode', 'merserk_smallMaxSize', 'merserk_largeMaxSize',
+    'merserk_divisible_by', 'merserk_crop', 'merserk_scale_type', 'merserk_vsr_quality',
+    'merserk_interpolation_multiplier', 'merserk_gpu_stabilization',
+    'merserk_frame_limit', 'merserk_gpu_interpolation_motion',
+)
+
+
+def _shared_specs():
+    schema = VTS_VAEDecodeEnhanced.INPUT_TYPES()
+    controls = {**schema['required'], **schema['optional']}
+    return {key: controls[key] for key in SHARED_SETTINGS}
+
+
+def _effective_settings(local, linked=None):
+    specs = _shared_specs()
+    defaults = {key: spec[1].get('default', spec[0][0] if isinstance(spec[0], list) else None)
+                for key, spec in specs.items()}
+    defaults.update({key: local[key] for key in SHARED_SETTINGS if key in local})
+    if linked is not None:
+        if not isinstance(linked, dict) or set(linked) != set(SHARED_SETTINGS):
+            raise ValueError('Invalid VAE Decode VTS (Enhanced) settings bundle.')
+        defaults.update(linked)
+    return defaults
+
+
+class VTS_VAEDecodeEnhancedSettings:
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {'required': _shared_specs()}
+
+    RETURN_TYPES = ('VTS_VAE_DECODE_ENHANCED_SETTINGS',)
+    RETURN_NAMES = ('settings',)
+    FUNCTION = 'build'
+    CATEGORY = 'VTS/latent'
+    DESCRIPTION = 'Shared processing and encoding settings for VAE Decode VTS (Enhanced).'
+
+    def build(self, **kwargs):
+        return (_effective_settings(kwargs),)
+
+
+# The latent wrapper materializes inputs before decode, so apply shared device
+# settings before it runs and forward the effective values to the output bundle.
+_latent_decode = VTS_VAEDecodeEnhanced.decode
+def _decode_with_shared_latent_controls(self, *args, **kwargs):
+    specs = _shared_specs()
+    names = ('latent_device_policy', 'latent_device')
+    controls = {name: kwargs.get(name, specs[name][1]['default']) for name in names}
+    linked = kwargs.get('settings')
+    if linked is not None:
+        effective = _effective_settings({}, linked)
+        controls = {name: effective[name] for name in names}
+    kwargs.update(controls)
+    kwargs['_shared_latent_controls'] = controls
+    return _latent_decode(self, *args, **kwargs)
+VTS_VAEDecodeEnhanced.decode = _decode_with_shared_latent_controls
+
+
+NODE_CLASS_MAPPINGS = {'VTS VAE Decode Enhanced': VTS_VAEDecodeEnhanced,
+                       'VTS VAE Decode Enhanced Settings': VTS_VAEDecodeEnhancedSettings}
+NODE_DISPLAY_NAME_MAPPINGS = {'VTS VAE Decode Enhanced': 'VAE Decode VTS (Enhanced)',
+                              'VTS VAE Decode Enhanced Settings': 'VAE Decode VTS (Enhanced) Settings'}
