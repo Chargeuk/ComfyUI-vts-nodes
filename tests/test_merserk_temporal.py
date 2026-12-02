@@ -330,4 +330,119 @@ class TemporalNodeTests(unittest.TestCase):
         for name,value in fields.items(): self.assertTrue(value[1].get('tooltip'),name)
 
 
-if __name__=='__main__': unittest.main()
+
+
+class DirectSocket(Socket):
+    mismatch = False
+    wrong_order = False
+    missing_output = False
+    instances = []
+
+    def send(self, data):
+        if isinstance(data, str):
+            value = json.loads(data)
+            if value.get('version') == 3:
+                self.setup = value
+                self.direct = value['direct_output']
+                self.multiplier = value['interpolation_multiplier'] if value['enable_frame_interpolation'] else 1
+                self.output_count = (value['frame_count'] - 1) * self.multiplier + 1
+                self.sent = 0
+                Path(self.direct['directory'], '.vts-reply').write_text('wrong' if self.mismatch else self.direct['probe'], encoding='ascii')
+                self.messages.put(json.dumps(dict(type='direct_ready', version=3)))
+                return
+            if value.get('type') == 'direct_confirm':
+                self.messages.put(json.dumps(dict(type='ready', version=3, chunk_bytes=module.CHUNK_BYTES,
+                    output_count=self.output_count, width=self.setup['target_width'], height=self.setup['target_height'],
+                    channels=self.setup['channels'], direct_output=True)))
+                return
+            if value.get('type') == 'end' and hasattr(self, 'direct'):
+                if self.missing_output:
+                    Path(self.direct['directory'], f"{self.direct['prefix']}_{self.direct['start_sequence']:06d}.{self.direct['format']}").unlink()
+                self.messages.put(json.dumps(dict(type='done', stats=dict(frames=len(self.frames), output_frames=self.sent),
+                    direct_output=dict(count=self.sent, width=self.setup['target_width'], height=self.setup['target_height'],
+                                       channels=3 if self.direct['format'] == 'jpg' else self.setup['channels']))))
+                return
+            return super().send(data)
+        if not hasattr(self, 'direct'):
+            return super().send(data)
+        self.data.extend(data)
+        if len(self.data) == self.header['bytes']:
+            with Image.open(io.BytesIO(self.data)) as image:
+                self.frames.append(image.copy())
+                for _ in range(1 if self.header['index'] == 0 else self.multiplier):
+                    ordinal = self.sent
+                    path = Path(self.direct['directory'], f"{self.direct['prefix']}_{self.direct['start_sequence'] + ordinal:06d}.{self.direct['format']}")
+                    if ordinal in self.direct['tail_indices']:
+                        image.save(Path(self.direct['directory'], f'.vts-context-{ordinal:06d}.png'))
+                    if self.direct['format'] == 'jpg':
+                        image.convert('RGB').save(path)
+                    else:
+                        image.save(path)
+                    self.sent += 1
+            self.messages.put(json.dumps(dict(type='frame_done', index=99 if self.wrong_order else self.header['index'], written=self.sent)))
+
+
+class DirectOutputTests(unittest.TestCase):
+    def setUp(self):
+        DirectSocket.instances = []
+        DirectSocket.mismatch = DirectSocket.wrong_order = DirectSocket.missing_output = False
+        self.images = torch.rand(2, 64, 64, 3)
+        self.node = module.VTSMerserkTemporalEnhance()
+
+    def run_direct(self, directory, **kw):
+        return self.node.enhance(self.images, enable_scaling=False, return_type='DiskImage',
+                                 output_dir=directory, _enhanced_output=True, **kw)[0]
+
+    def test_disabled_bypasses_translation_and_uses_legacy(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(module, 'connect', Socket), \
+             patch.object(module, '_windows_path', side_effect=AssertionError('must not translate')):
+            self.run_direct(directory)
+            self.assertEqual(Socket.instances[-1].setup['version'], 1)
+
+    def test_formats_names_settings_and_lossless_selected_context(self):
+        for fmt, quality in [('jpg', 87), ('png', 95), ('webp', 101)]:
+            with self.subTest(fmt=fmt), tempfile.TemporaryDirectory() as directory, \
+                 patch.object(module, 'connect', DirectSocket), patch.object(module, '_windows_path', str):
+                observed = []
+                result = self.run_direct(directory, _direct_disk_write=True, format=fmt, quality=quality,
+                    prefix='mapped', start_sequence=12, compression_level=3, enable_frame_interpolation=True,
+                    interpolation_multiplier=2, _direct_tail_indices=[0, 2],
+                    _frame_observer=lambda index, image: observed.append((index, np.array(image))))
+                setup = DirectSocket.instances[-1].setup['direct_output']
+                self.assertEqual((setup['format'], setup['quality'], setup['compression_level']), (fmt, quality, 3))
+                self.assertEqual([x[0] for x in observed], [0, 2])
+                np.testing.assert_array_equal(observed[0][1], (self.images[0].numpy() * 255).round().astype(np.uint8))
+                self.assertEqual(sorted(p.name for p in Path(result.output_dir).iterdir()),
+                                 [f'mapped_{i:06d}.{fmt}' for i in range(12, 15)])
+
+    def test_probe_mismatch_uses_fresh_legacy_before_upload(self):
+        DirectSocket.mismatch = True
+        with tempfile.TemporaryDirectory() as directory, patch.object(module, 'connect', DirectSocket), \
+             patch.object(module, '_windows_path', str):
+            result = self.run_direct(directory, _direct_disk_write=True)
+            self.assertEqual(len(DirectSocket.instances), 2)
+            self.assertEqual(DirectSocket.instances[0].frames, [])
+            self.assertEqual(DirectSocket.instances[1].setup['version'], 1)
+            self.assertEqual(len(result), 2)
+
+    def test_wrong_frame_order_cleans_staging_without_legacy_retry(self):
+        DirectSocket.wrong_order = True
+        with tempfile.TemporaryDirectory() as directory, patch.object(module, 'connect', DirectSocket), \
+             patch.object(module, '_windows_path', str):
+            with self.assertRaises(ValueError):
+                self.run_direct(directory, _direct_disk_write=True)
+            self.assertEqual(len(DirectSocket.instances), 1)
+            self.assertEqual(list(Path(directory).iterdir()), [])
+
+    def test_missing_file_is_rejected_and_cleaned(self):
+        DirectSocket.missing_output = True
+        with tempfile.TemporaryDirectory() as directory, patch.object(module, 'connect', DirectSocket), \
+             patch.object(module, '_windows_path', str):
+            with self.assertRaisesRegex(ValueError, 'incomplete'):
+                self.run_direct(directory, _direct_disk_write=True)
+            self.assertEqual(len(DirectSocket.instances), 1)
+            self.assertEqual(list(Path(directory).iterdir()), [])
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -1,8 +1,12 @@
 """Ordered lossless image streaming through Merserk temporal enhancement."""
 import io
 import json
+import logging
 import os
 import shutil
+import secrets
+import subprocess
+from contextlib import contextmanager
 import sys
 import tempfile
 import threading
@@ -29,6 +33,60 @@ from vtsUtils import DiskImage, vtsImageTypes
 from vts_image_sizing import ScaleToMinDimensions
 
 CHUNK_BYTES = 256 * 1024
+LOG = logging.getLogger(__name__)
+
+
+def _windows_path(path):
+    # The probe proves that both processes see the same directory, even when
+    # a syntactically valid mapping refers to a different filesystem.
+    if os.name == "nt":
+        return str(path)
+    return subprocess.run(["wslpath", "-w", str(path)], check=True,
+                          capture_output=True, text=True, timeout=5).stdout.strip()
+
+
+@contextmanager
+def _sequence_connection(url, setup, direct, stage, timeout):
+    options = dict(open_timeout=min(30, timeout), close_timeout=2,
+                   max_size=CHUNK_BYTES + 1024, max_queue=2, compression=None, proxy=None)
+    if direct:
+        confirmed = False
+        try:
+            with connect(url, **dict(options, open_timeout=min(5, timeout))) as candidate:
+                candidate.send(json.dumps(dict(setup, version=3, direct_output=direct,
+                                               enable_frame_interpolation=setup.get('enable_frame_interpolation', False),
+                                               interpolation_multiplier=setup.get('interpolation_multiplier', 2))))
+                ready = VTSMerserkTemporalEnhance._message(candidate, time.monotonic() + min(5, timeout))
+                if ready != {'type': 'direct_ready', 'version': 3}:
+                    raise ValueError('Direct output preflight was not accepted.')
+                token = direct['probe'].encode('ascii')
+                # Bound both reads and confirm this is still our staging directory.
+                with (stage / '.vts-probe').open('rb') as marker:
+                    owned = marker.read(33) == token
+                with (stage / '.vts-reply').open('rb') as reply:
+                    matched = reply.read(33) == token
+                if not owned or not matched:
+                    raise ValueError('Direct output probe did not match.')
+                # Treat a failed confirm send as ambiguous: the server may have received it.
+                confirmed = True
+                candidate.send(json.dumps({'type': 'direct_confirm'}))
+                # After confirmation, all errors belong to the actual job; never
+                # silently run it a second time through the legacy protocol.
+                LOG.info('Merserk direct disk output accepted.')
+                yield candidate, True
+                return
+        except Exception:
+            # Only pre-confirm failures may start a fresh legacy connection.
+            if confirmed:
+                raise
+            model_management.throw_exception_if_processing_interrupted()
+            LOG.info('Merserk direct disk output preflight failed; using streamed output. Check server support and shared-folder access.')
+        # Discard everything created by this proven-owned preflight before fallback.
+        shutil.rmtree(stage)
+        stage.mkdir()
+    with connect(url, **options) as socket:
+        socket.send(json.dumps(setup))
+        yield socket, False
 
 
 class MerserkWorkerRestarted(RuntimeError):
@@ -144,7 +202,8 @@ class VTSMerserkTemporalEnhance(ScaleToMinDimensions):
                 enable_frame_interpolation=False, interpolation_multiplier=2,
                 format="png", quality=95, compression_level=1, prefix="frame",
                 start_sequence=0, num_workers=1, webp_lossless=True,
-                _frame_observer=None, _enhanced_output=False):
+                _frame_observer=None, _enhanced_output=False, _direct_disk_write=False,
+                _direct_tail_indices=None):
         input_storage = return_type == "Input"
         if return_type == "Input":
             return_type = "DiskImage" if isinstance(images, DiskImage) else "Tensor"
@@ -211,6 +270,7 @@ class VTSMerserkTemporalEnhance(ScaleToMinDimensions):
             if enable_neural_rendering and (min(tw, th) < 64 or max(tw, th) > 7680 or min(tw, th) > 4320):
                 raise ValueError("Neural output must be at least 64 per side and fit within 7680 by 4320 (either orientation).")
         saved_directory = None
+        direct = None
         writer = None
         console_progress = None
         pending = deque()
@@ -225,7 +285,29 @@ class VTSMerserkTemporalEnhance(ScaleToMinDimensions):
                 else:
                     destination = Path(os.path.expandvars(output_dir)).expanduser() if output_dir.strip() else Path(folder_paths.get_output_directory()) / "merserk_temporal"
                 destination.mkdir(parents=True, exist_ok=True)
-                saved_directory = Path(tempfile.mkdtemp(prefix="sequence-", dir=destination.resolve()))
+                destination = destination.resolve()
+                if _direct_disk_write and _enhanced_output and remote:
+                    owned = False
+                    try:
+                        probe = secrets.token_hex(16)
+                        saved_directory = destination / ('vts-direct-' + probe)
+                        saved_directory.mkdir()
+                        owned = True
+                        (saved_directory / '.vts-probe').write_bytes(probe.encode('ascii'))
+                        mapped = _windows_path(saved_directory)
+                        if not mapped:
+                            raise ValueError('No Windows path mapping.')
+                        direct = dict(directory=mapped, probe=probe, prefix=prefix,
+                                      start_sequence=start_sequence, format=format, quality=quality,
+                                      compression_level=compression_level,
+                                      tail_indices=list(_direct_tail_indices or []))
+                    except (OSError, ValueError, subprocess.SubprocessError):
+                        LOG.info('Merserk direct disk output path mapping or staging failed; using streamed output. Check shared-folder access.')
+                        if owned:
+                            shutil.rmtree(saved_directory)
+                        saved_directory = None
+                if saved_directory is None:
+                    saved_directory = Path(tempfile.mkdtemp(prefix="sequence-", dir=destination))
                 if num_workers:
                     writer = ThreadPoolExecutor(max_workers=num_workers, thread_name_prefix='vts-temporal-save')
                 output = None
@@ -312,19 +394,19 @@ class VTSMerserkTemporalEnhance(ScaleToMinDimensions):
                     raise ValueError("Enter the Merserk server URL, for example http://192.168.1.1:7865.")
                 url = urlunsplit(('wss' if address.scheme in ('https','wss') else 'ws', address.netloc,
                     address.path.rstrip('/') + '/vts/enhance_sequence', '', ''))
-                with connect(url, open_timeout=min(30, timeout_seconds), close_timeout=2,
-                             max_size=CHUNK_BYTES + 1024, max_queue=2, compression=None, proxy=None) as socket, \
+                setup = dict(version=2 if interpolate else 1, queue_status=True, width=upload_size[0], height=upload_size[1], target_width=tw,
+                    target_height=th, channels=channels, frame_count=count, enable_neural_rendering=enable_neural_rendering,
+                    vsr_quality={'Low':1,'Medium':2,'High':3,'Ultra':4}[vsr_quality],
+                    parameters=parameters, timeout_seconds=timeout_seconds)
+                if interpolate:
+                    setup.update(enable_frame_interpolation=True, interpolation_multiplier=multiplier)
+                # Version 3 always carries the v2 interpolation controls.
+                with _sequence_connection(url, setup, direct, saved_directory, timeout_seconds) as (socket, direct_active), \
                      ThreadPoolExecutor(max_workers=1, thread_name_prefix='vts-temporal-upload') as loader:
-                    setup = dict(version=2 if interpolate else 1, queue_status=True, width=upload_size[0], height=upload_size[1], target_width=tw,
-                        target_height=th, channels=channels, frame_count=count, enable_neural_rendering=enable_neural_rendering,
-                        vsr_quality={'Low':1,'Medium':2,'High':3,'Ultra':4}[vsr_quality],
-                        parameters=parameters, timeout_seconds=timeout_seconds)
-                    if interpolate:
-                        setup.update(enable_frame_interpolation=True, interpolation_multiplier=multiplier)
-                    socket.send(json.dumps(setup))
                     ready = self._ready(socket, timeout_seconds)
-                    if any(ready.get(k) != v for k,v in dict(type='ready',version=setup['version'],output_count=output_count,
-                            width=tw,height=th,channels=channels,chunk_bytes=CHUNK_BYTES).items()):
+                    expected = dict(type='ready',version=3 if direct_active else setup['version'],output_count=output_count,
+                                    width=tw,height=th,channels=channels,chunk_bytes=CHUNK_BYTES)
+                    if any(ready.get(k) != v for k,v in expected.items()) or (direct_active and ready.get('direct_output') is not True):
                         raise ValueError("Merserk does not support the expected temporal enhancement protocol.")
                     credits = threading.Semaphore(2)
                     stopped = threading.Event()
@@ -351,40 +433,87 @@ class VTSMerserkTemporalEnhance(ScaleToMinDimensions):
                     sending = loader.submit(upload)
                     try:
                         index = 0
-                        for source_index in range(count):
-                            for _ in range(1 if source_index == 0 else multiplier):
-                                deadline = time.monotonic() + timeout_seconds
+                        if direct_active:
+                            for source_index in range(count):
                                 if sending.done() and sending.exception() is not None:
                                     raise sending.exception()
-                                header = self._message(socket, deadline)
-                                if header.get('type') != 'enhanced' or header.get('index') != index:
-                                    raise ValueError("Merserk returned frames out of order.")
-                                size = header.get('bytes')
-                                if isinstance(size,bool) or not isinstance(size,int) or not 0 < size <= tw * th * 8 + 1024 * 1024:
-                                    raise ValueError("Invalid returned PNG length.")
-                                data = bytearray()
-                                while len(data) < size:
-                                    chunk = self._receive(socket,deadline)
-                                    if not isinstance(chunk,bytes) or not chunk or len(chunk)>CHUNK_BYTES or len(data)+len(chunk)>size:
-                                        raise ValueError("Invalid returned PNG chunk.")
-                                    data.extend(chunk)
-                                with Image.open(io.BytesIO(data)) as image:
-                                    if image.format != 'PNG' or image.mode != ('RGBA' if channels==4 else 'RGB'):
-                                        raise ValueError("Expected an 8-bit PNG with matching channels.")
-                                    emit(index,image)
-                                del data
-                                index += 1
-                            if interpolate:
                                 frame_done = self._message(socket, time.monotonic() + timeout_seconds)
-                                if frame_done != dict(type='frame_done', index=source_index):
-                                    raise ValueError("Merserk returned an invalid interpolation interval.")
-                            credits.release()
+                                written = 1 if source_index == 0 else 1 + source_index * multiplier
+                                if frame_done != dict(type='frame_done', index=source_index, written=written):
+                                    raise ValueError('Merserk returned an invalid direct frame count or order.')
+                                delta = written - index
+                                progress.update(delta)
+                                console_progress.update(delta)
+                                if index == 0:
+                                    console_progress.set_description('Merserk')
+                                index = written
+                                credits.release()
+                        else:
+                            for source_index in range(count):
+                                for _ in range(1 if source_index == 0 else multiplier):
+                                    deadline = time.monotonic() + timeout_seconds
+                                    if sending.done() and sending.exception() is not None:
+                                        raise sending.exception()
+                                    header = self._message(socket, deadline)
+                                    if header.get('type') != 'enhanced' or header.get('index') != index:
+                                        raise ValueError("Merserk returned frames out of order.")
+                                    size = header.get('bytes')
+                                    if isinstance(size,bool) or not isinstance(size,int) or not 0 < size <= tw * th * 8 + 1024 * 1024:
+                                        raise ValueError("Invalid returned PNG length.")
+                                    data = bytearray()
+                                    while len(data) < size:
+                                        chunk = self._receive(socket,deadline)
+                                        if not isinstance(chunk,bytes) or not chunk or len(chunk)>CHUNK_BYTES or len(data)+len(chunk)>size:
+                                            raise ValueError("Invalid returned PNG chunk.")
+                                        data.extend(chunk)
+                                    with Image.open(io.BytesIO(data)) as image:
+                                        if image.format != 'PNG' or image.mode != ('RGBA' if channels==4 else 'RGB'):
+                                            raise ValueError("Expected an 8-bit PNG with matching channels.")
+                                        emit(index,image)
+                                    del data
+                                    index += 1
+                                if interpolate:
+                                    frame_done = self._message(socket, time.monotonic() + timeout_seconds)
+                                    if frame_done != dict(type='frame_done', index=source_index):
+                                        raise ValueError("Merserk returned an invalid interpolation interval.")
+                                credits.release()
                         sending.result()
                         done = self._message(socket,time.monotonic()+timeout_seconds)
                         if done.get('type') != 'done' or done.get('stats',{}).get('frames') != count:
                             raise ValueError("Merserk did not complete the full sequence.")
-                        if interpolate and done.get('stats', {}).get('output_frames') != output_count:
+                        if (interpolate or direct_active) and done.get('stats', {}).get('output_frames') != output_count:
                             raise ValueError("Merserk did not complete all interpolated frames.")
+                        if direct_active:
+                            info = dict(count=output_count, width=tw, height=th,
+                                        channels=3 if format == 'jpg' else channels)
+                            if done.get('direct_output') != info:
+                                raise ValueError('Merserk returned invalid direct output metadata.')
+                            expected_files = {f"{prefix}_{start_sequence + ordinal:06d}.{format}"
+                                              for ordinal in range(output_count)}
+                            expected_files.update({'.vts-probe', '.vts-reply'})
+                            expected_files.update(f'.vts-context-{ordinal:06d}.png' for ordinal in direct['tail_indices'])
+                            entries = {entry.name: entry for entry in os.scandir(saved_directory)}
+                            if set(entries) != expected_files or any(
+                                    not entry.is_file(follow_symlinks=False) or entry.stat(follow_symlinks=False).st_size == 0
+                                    for entry in entries.values()):
+                                raise ValueError('Merserk direct output files are incomplete or unexpected.')
+                            # Read only bounded samples for image metadata: verifying every
+                            # compressed image would reread the entire output sequence.
+                            for ordinal in {0, output_count - 1}:
+                                path = saved_directory / f"{prefix}_{start_sequence + ordinal:06d}.{format}"
+                                with Image.open(path) as image:
+                                    if image.format != {'jpg': 'JPEG', 'png': 'PNG', 'webp': 'WEBP'}[format] or image.size != (tw, th) or image.mode != ('RGB' if info['channels'] == 3 else 'RGBA'):
+                                        raise ValueError('Invalid direct output image.')
+                            for ordinal in direct['tail_indices']:
+                                with Image.open(saved_directory / f'.vts-context-{ordinal:06d}.png') as image:
+                                    if image.format != 'PNG' or image.size != (tw, th) or image.mode != ('RGBA' if channels == 4 else 'RGB'):
+                                        raise ValueError('Invalid direct context image.')
+                                    if _frame_observer is not None:
+                                        _frame_observer(ordinal, image)
+                            for marker in ('.vts-probe', '.vts-reply'):
+                                (saved_directory / marker).unlink(missing_ok=True)
+                            for ordinal in direct['tail_indices']:
+                                (saved_directory / f'.vts-context-{ordinal:06d}.png').unlink()
                     finally:
                         stopped.set()
                         socket.close()
@@ -404,7 +533,7 @@ class VTSMerserkTemporalEnhance(ScaleToMinDimensions):
             if writer is not None:
                 writer.shutdown(wait=True)
             if saved_directory is not None and not success:
-                shutil.rmtree(saved_directory)
+                shutil.rmtree(saved_directory, ignore_errors=True)
 
 
 NODE_CLASS_MAPPINGS = {"VTS Merserk Temporal Enhance": VTSMerserkTemporalEnhance}

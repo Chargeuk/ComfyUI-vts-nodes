@@ -177,6 +177,7 @@ class VTS_VAEDecodeEnhanced(VTS_VAEDecodeTiled):
             'context_source': (CONTEXT_SOURCES, {'default': 'None'}),
             'context_length': (['22', '5', '39', '56'], {'default': '22'}),
             'enable_merserk': ('BOOLEAN', {'default': False}),
+            'merserk_direct_disk_write': ('BOOLEAN', {'default': False, 'tooltip': 'Let a compatible Merserk server write final DiskImage files directly to a shared output folder.'}),
         }
         controls = _merserk_inputs()
         factor_type, factor_options = controls['upscaling_factor']
@@ -202,6 +203,7 @@ class VTS_VAEDecodeEnhanced(VTS_VAEDecodeTiled):
                context_prefix='VAE_Decode_VTS_(Enhanced)', context_start_sequence=0,
                context_compression_level=3, **kwargs):
         options = {name: kwargs.pop('merserk_' + name) for name in _merserk_inputs() if 'merserk_' + name in kwargs}
+        direct_disk_write = kwargs.pop('merserk_direct_disk_write', False)
         multiplier = int(options.pop('interpolation_multiplier', 1))
         if multiplier not in (1, 2, 3, 4, 8):
             raise ValueError('Merserk interpolation multiplier must be 1, 2, 3, 4 or 8.')
@@ -306,7 +308,8 @@ class VTS_VAEDecodeEnhanced(VTS_VAEDecodeTiled):
                     options.update(output_dir=kwargs['output_dir'], prefix=prefix, start_sequence=start,
                                    format=kwargs['format'], quality=disk_quality,
                                    compression_level=kwargs['compression_level'],
-                                   webp_lossless=quality is None, _enhanced_output=True)
+                                   webp_lossless=quality is None, _enhanced_output=True,
+                                   _direct_disk_write=direct_disk_write)
                     if merserk_context:
                         expected_multiplier = multiplier if original_count > 1 else 1
                         expected_output = (original_count - 1) * expected_multiplier + 1
@@ -328,6 +331,8 @@ class VTS_VAEDecodeEnhanced(VTS_VAEDecodeTiled):
                                 tensor = _resize(tensor, target.shape[4] * 16, target.shape[3] * 16)
                             tail_frames.append(tensor[0])
                         options['_frame_observer'] = observe
+                        if direct_disk_write:
+                            options['_direct_tail_indices'] = list(range(first_selected, expected_output, selected_stride))
                     staged, = VTSMerserkTemporalEnhance().enhance(images, return_type='DiskImage', **options)
                     del images
                     output_count = len(staged)

@@ -62,6 +62,7 @@ class EnhancedTests(unittest.TestCase):
         self.assertNotIn('color_ref', optional)
         for name in ('relayvsr_model', 'relayvsr_vae', 'relayvsr_seed', 'relayvsr_detail'):
             self.assertIn(name, optional)
+        self.assertEqual(optional['merserk_direct_disk_write'][1]['default'], False)
         self.assertNotIn('merserk_enable_frame_interpolation', optional)
         self.assertEqual(optional['merserk_interpolation_multiplier'][0], [1, 2, 3, 4, 8])
 
@@ -269,6 +270,50 @@ class EnhancedTests(unittest.TestCase):
                 self.assertEqual(sentinel.read_text(),'keep')
                 self.assertFalse(list(Path(directory).glob('sequence-*')))
                 self.assertIn(os.path.join(directory,r'mapped_list_000001_\d{6}\.jpg'),NODE.DiskImage._saved_images)
+
+    def test_direct_disk_toggle_routes_mapped_output_and_selected_context(self):
+        fixture_spec = importlib.util.spec_from_file_location('vts_direct_socket_fixture',
+            Path(__file__).with_name('test_merserk_temporal.py'))
+        fixture = importlib.util.module_from_spec(fixture_spec)
+        fixture_spec.loader.exec_module(fixture)
+        socket = fixture.DirectSocket
+        merserk = sys.modules[NODE.VTSMerserkTemporalEnhance.__module__]
+        z = self.z[:, :, :7]
+        source = self.vae.decode(z).reshape(-1, 64, 96, 3)
+        quantized = (source * 255).round() / 255
+        interpolated = torch.stack([quantized[0], *[frame for frame in quantized[1:] for _ in range(2)]])
+        cases = (('Merserk — original frames', 'webp', 101, [34, 36, 38, 40, 42], quantized[-5:]),
+                 ('Merserk — interpolated frames', 'jpg', 40, [38, 39, 40, 41, 42], interpolated[-5:]))
+        for selection, fmt, quality, indices, expected in cases:
+            with self.subTest(selection=selection), tempfile.TemporaryDirectory() as directory:
+                socket.instances = []
+                socket.mismatch = socket.wrong_order = socket.missing_output = False
+                captured = []
+                def encode(images):
+                    captured.append(images.clone())
+                    return torch.zeros(1, 24, NODE._steps_for_frames(len(images)), 4, 6)
+                with patch.object(merserk, 'connect', socket), patch.object(merserk, '_windows_path', str), \
+                     patch.object(self.vae, 'encode', side_effect=encode), \
+                     patch.object(NODE, 'resolve_list_mapped_output_identity', return_value=('mapped_list_000001', 7)):
+                    result, context, actual = self.node.decode(self.vae, {'samples': z}, tile_size_x=0,
+                        temporal_size=0, enable_merserk=True, merserk_direct_disk_write=True,
+                        merserk_enable_scaling=False, merserk_interpolation_multiplier=2,
+                        context_source=selection, context_length='5', return_type='DiskImage',
+                        output_dir=directory, prefix='mapped', start_sequence=3, format=fmt,
+                        quality=quality, compression_level=3, num_workers=0)
+                self.assertEqual(len(socket.instances), 1)
+                setup = socket.instances[0].setup
+                self.assertEqual(setup['version'], 3)
+                direct = setup['direct_output']
+                self.assertEqual((direct['prefix'], direct['start_sequence'], direct['format'],
+                                  direct['quality'], direct['compression_level'], direct['tail_indices']),
+                                 ('mapped_list_000001', 7, fmt, quality, 3, indices))
+                self.assertEqual((result.output_dir, result.prefix, result.start_sequence, len(result), actual),
+                                 (directory, 'mapped_list_000001', 7, 43, 2))
+                self.assertEqual(context['frame_count'], 5)
+                self.assertTrue(torch.allclose(captured[0], expected, atol=1e-6))
+                self.assertEqual({path.name for path in Path(directory).iterdir()},
+                                 {f'mapped_list_000001_{number:06d}.{fmt}' for number in range(7, 50)})
 
     def test_streamed_passthrough_retains_float_context_and_literal_output_path(self):
         merserk=sys.modules[NODE.VTSMerserkTemporalEnhance.__module__]
