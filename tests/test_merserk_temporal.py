@@ -86,6 +86,62 @@ class TemporalNodeTests(unittest.TestCase):
         params=dict(enable_scaling=False,nr_passes=2,shimmer_suppression=.6)
         params.update(kwargs)
         return self.node.enhance(self.images,**params)[0]
+    def test_upload_summary_streamed_counts_bytes_and_credits(self):
+        class MeasuringSocket(Socket):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.upload_bytes = 0
+            def send(self, data):
+                if isinstance(data, str):
+                    value = json.loads(data)
+                    if value.get('type') == 'frame':
+                        self.upload_bytes += value['bytes']
+                return super().send(data)
+        for limit in (0, 2):
+            with self.subTest(limit=limit), patch.object(module, 'connect', MeasuringSocket), \
+                 patch.object(module.LOG, 'info') as info:
+                self.run_node(frame_limit=limit)
+                summaries = [call.args for call in info.call_args_list if call.args[0].startswith('Merserk upload complete:')]
+                self.assertEqual(len(summaries), 1)
+                line = summaries[0][0] % summaries[0][1:]
+                self.assertIn(f'mode=streamed frame_limit={limit} frames=3 bytes={MeasuringSocket.instances[-1].upload_bytes}', line)
+                self.assertIn(f'credit_count={0 if limit == 0 else 3}', line)
+                if limit == 0:
+                    self.assertIn('credit_total_s=0.000 credit_max_s=0.000', line)
+                self.assertIn('send time includes socket buffering/backpressure', line)
+
+    def test_no_upload_summary_on_startup_send_failure_or_cancel(self):
+        class FailingSocket(Socket):
+            def send(self, data):
+                if isinstance(data, bytes):
+                    raise OSError('upload failed')
+                return super().send(data)
+        class CancelSocket(Socket):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.frame_sent = module.threading.Event()
+                self.ready_read = False
+            def send(self, data):
+                result = super().send(data)
+                if isinstance(data, bytes):
+                    self.frame_sent.set()
+                return result
+            def recv(self, timeout=None):
+                if self.ready_read:
+                    if not self.frame_sent.wait(5):
+                        raise AssertionError('first upload did not finish')
+                    raise ValueError('receiver cancelled')
+                self.ready_read = True
+                return super().recv(timeout)
+        for kind in ('startup', 'send', 'cancel'):
+            with self.subTest(kind=kind), patch.object(module.LOG, 'info') as info:
+                Socket.ready_fields = {'frame_limit': None} if kind == 'startup' else {}
+                cls = {'startup': Socket, 'send': FailingSocket, 'cancel': CancelSocket}[kind]
+                with patch.object(module, 'connect', cls), self.assertRaises((ValueError, OSError, RuntimeError)):
+                    self.run_node(frame_limit=1)
+                self.assertFalse(any(call.args[0].startswith('Merserk upload complete:') for call in info.call_args_list))
+        Socket.ready_fields = {}
+
     def test_frame_limit_confirmation_and_credits(self):
         class GatedSocket(Socket):
             target = 0
@@ -484,6 +540,28 @@ class DirectOutputTests(unittest.TestCase):
     def run_direct(self, directory, **kw):
         return self.node.enhance(self.images, enable_scaling=False, return_type='DiskImage',
                                  output_dir=directory, _enhanced_output=True, **kw)[0]
+
+    def test_upload_summary_direct_counts_bytes_and_credits(self):
+        class MeasuringDirectSocket(DirectSocket):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.upload_bytes = 0
+            def send(self, data):
+                if isinstance(data, str):
+                    value = json.loads(data)
+                    if value.get('type') == 'frame':
+                        self.upload_bytes += value['bytes']
+                return super().send(data)
+        for limit in (0, 1):
+            with self.subTest(limit=limit), tempfile.TemporaryDirectory() as directory, \
+                 patch.object(module, 'connect', MeasuringDirectSocket), patch.object(module, '_windows_path', str), \
+                 patch.object(module.LOG, 'info') as info:
+                self.run_direct(directory, _direct_disk_write=True, frame_limit=limit)
+                summaries = [call.args for call in info.call_args_list if call.args[0].startswith('Merserk upload complete:')]
+                self.assertEqual(len(summaries), 1)
+                line = summaries[0][0] % summaries[0][1:]
+                self.assertIn(f'mode=direct frame_limit={limit} frames=2 bytes={MeasuringDirectSocket.instances[-1].upload_bytes}', line)
+                self.assertIn(f'credit_count={0 if limit == 0 else 2}', line)
 
     def test_disabled_bypasses_translation_and_uses_legacy(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(module, 'connect', Socket), \

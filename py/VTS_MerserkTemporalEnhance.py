@@ -445,6 +445,7 @@ class VTSMerserkTemporalEnhance(ScaleToMinDimensions):
                     if gpu_interpolation_motion:
                         setup['gpu_interpolation_motion'] = True
                 # Version 3 always carries the v2 interpolation controls.
+                setup_started = time.monotonic()
                 with _sequence_connection(url, setup, direct, saved_directory, timeout_seconds) as (socket, direct_active), \
                      ThreadPoolExecutor(max_workers=1, thread_name_prefix='vts-temporal-upload') as loader:
                     try:
@@ -460,6 +461,7 @@ class VTSMerserkTemporalEnhance(ScaleToMinDimensions):
                     # Never start uploading unless the server confirms the requested bound.
                     if type(ready.get('frame_limit')) is not int or ready['frame_limit'] != frame_limit:
                         raise ValueError('Merserk server did not confirm the requested frame limit; update the server.')
+                    setup_elapsed = time.monotonic() - setup_started
                     # The backend may change after the first processed frame.
                     last_stabilization = None
                     def log_stabilization(message):
@@ -498,20 +500,61 @@ class VTSMerserkTemporalEnhance(ScaleToMinDimensions):
                     stopped = threading.Event()
 
                     def upload():
+                        started = time.monotonic()
+                        totals = {'credit': 0.0, 'prepare': 0.0, 'png': 0.0, 'send': 0.0}
+                        maxima = dict.fromkeys(totals, 0.0)
+                        credit_count = total_bytes = 0
+                        first_frame = 0.0
+
+                        def record(stage, start):
+                            elapsed = time.monotonic() - start
+                            totals[stage] += elapsed
+                            maxima[stage] = max(maxima[stage], elapsed)
+
                         try:
                             for index in range(count):
-                                while credits is not None and not credits.acquire(timeout=.25):
-                                    if stopped.is_set(): return
+                                if credits is not None:
+                                    stage_start = time.monotonic()
+                                    while not credits.acquire(timeout=.25):
+                                        if stopped.is_set(): return
+                                    record('credit', stage_start)
+                                    credit_count += 1
                                 if stopped.is_set(): return
-                                with prepare(index) as image, io.BytesIO() as buffer:
+                                stage_start = time.monotonic()
+                                image = prepare(index)
+                                record('prepare', stage_start)
+                                with image, io.BytesIO() as buffer:
+                                    stage_start = time.monotonic()
                                     image.save(buffer, format='PNG', compress_level=1)
                                     png = buffer.getvalue()
+                                    record('png', stage_start)
+                                stage_start = time.monotonic()
                                 socket.send(json.dumps(dict(type='frame',index=index,bytes=len(png))))
                                 for offset in range(0,len(png),CHUNK_BYTES):
                                     if stopped.is_set(): return
                                     socket.send(png[offset:offset+CHUNK_BYTES])
+                                record('send', stage_start)
+                                total_bytes += len(png)
+                                if index == 0:
+                                    first_frame = time.monotonic() - started
                                 del png
+                            end_start = time.monotonic()
                             socket.send(json.dumps(dict(type='end')))
+                            end_elapsed = time.monotonic() - end_start
+                            elapsed = time.monotonic() - started
+                            # Send call time includes any socket buffering or backpressure.
+                            LOG.info('Merserk upload complete: mode=%s frame_limit=%d frames=%d bytes=%d '
+                                     'elapsed_s=%.3f MiB_per_s=%.3f setup_ready_s=%.3f first_frame_s=%.3f '
+                                     'credit_count=%d credit_total_s=%.3f credit_max_s=%.3f '
+                                     'prepare_total_s=%.3f prepare_max_s=%.3f '
+                                     'png_total_s=%.3f png_max_s=%.3f '
+                                     'send_total_s=%.3f send_max_s=%.3f end_send_s=%.3f '
+                                     '(send time includes socket buffering/backpressure)',
+                                     'direct' if direct_active else 'streamed', frame_limit, count, total_bytes,
+                                     elapsed, total_bytes / (1024 * 1024) / elapsed if elapsed else 0.0,
+                                     setup_elapsed, first_frame, credit_count, totals['credit'], maxima['credit'],
+                                     totals['prepare'], maxima['prepare'], totals['png'], maxima['png'],
+                                     totals['send'], maxima['send'], end_elapsed)
                         except BaseException:
                             socket.close()
                             raise
