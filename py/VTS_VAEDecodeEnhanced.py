@@ -1,10 +1,12 @@
 """Independent spatial/temporal VAE tiling and optional video postprocessing."""
 import logging
 import os
+import shutil
 import sys
 import weakref
 
 import folder_paths
+import numpy as np
 import torch
 from comfy import model_management
 
@@ -284,42 +286,105 @@ class VTS_VAEDecodeEnhanced(VTS_VAEDecodeTiled):
         if context_source == 'Processed frames (before Merserk)':
             context_images = images[-frame_count:].clone()
         actual = 1
-        if enable_merserk:
-            # Enhanced uses Multiplier only for enlargement; other Merserk stages remain independent.
-            if (options.get('enable_scaling', True) and options.get('sizing_mode', 'Scale to Min') == 'Multiplier'
-                    and float(options.get('upscaling_factor', 1.0)) <= 1.0):
-                options['enable_scaling'] = False
-            original_count = len(images)
-            model_management.throw_exception_if_processing_interrupted()
-            images, = VTSMerserkTemporalEnhance().enhance(images, return_type='Tensor', **options)
-            if len(images) != original_count:
-                if original_count <= 1 or len(images) < original_count:
-                    raise ValueError('Merserk returned an inconsistent frame count.')
-                actual, remainder = divmod(len(images) - 1, original_count - 1)
-                if remainder:
-                    raise ValueError('Merserk returned an inconsistent frame count.')
-        if has_context and not provided:
-            if merserk_context:
-                stride = actual if context_source == 'Merserk — original frames' else 1
-                context_images = images[::stride][-frame_count:].clone()
-            if len(context_images) != frame_count:
-                raise ValueError('Selected context source has too few frames.')
-            if context_images.shape[1:3] != (target.shape[3] * 16, target.shape[4] * 16):
-                context_images = _resize(context_images, target.shape[4] * 16, target.shape[3] * 16)
-            model_management.throw_exception_if_processing_interrupted()
-            encoded = vae.encode(context_images)
-            expected = (1, 24, _steps_for_frames(frame_count), *target.shape[3:])
-            if not isinstance(encoded, torch.Tensor) or tuple(encoded.shape) != expected:
-                raise ValueError('H3 VAE context encoding must produce latent shape %s.' % (expected,))
-            context = {'video': encoded.detach().clone(), 'frame_count': frame_count, 'source_frames': source_frames}
-        context = store_context(context, context_return_type, context_output_dir, context_prefix, context_start_sequence, context_compression_level)
-        if kwargs['return_type'] == 'Tensor':
-            return images, context, actual
-        prefix, start = resolve_list_mapped_output_identity(kwargs['prefix'], kwargs['start_sequence'])
-        paths = save_images(image=images, prefix=prefix, start_sequence=start, output_dir=kwargs['output_dir'], format=kwargs['format'], num_workers=kwargs['num_workers'], compression_level=kwargs['compression_level'], quality=kwargs['quality'])
-        result = DiskImage(prefix=prefix, start_sequence=start, number_of_images=len(paths), output_dir=kwargs['output_dir'], format=kwargs['format'], image=images, compression_level=kwargs['compression_level'], quality=kwargs['quality'])
-        model_management.soft_empty_cache()
-        return result, context, actual
+        staged = None
+        # This tail contains only selected, pre-codec frames at continuation resolution.
+        tail_frames = []
+        try:
+            if enable_merserk:
+                # Enhanced uses Multiplier only for enlargement; other Merserk stages remain independent.
+                if (options.get('enable_scaling', True) and options.get('sizing_mode', 'Scale to Min') == 'Multiplier'
+                        and float(options.get('upscaling_factor', 1.0)) <= 1.0):
+                    options['enable_scaling'] = False
+                original_count = len(images)
+                model_management.throw_exception_if_processing_interrupted()
+                if kwargs['return_type'] == 'DiskImage':
+                    prefix, start = resolve_list_mapped_output_identity(kwargs['prefix'], kwargs['start_sequence'])
+                    # The final image output's worker setting controls the bounded writer.
+                    options['num_workers'] = min(16, max(0, kwargs['num_workers']))
+                    quality = kwargs['quality']
+                    disk_quality = (101 if kwargs['format'].lower() == 'webp' else 95) if quality is None else quality
+                    options.update(output_dir=kwargs['output_dir'], prefix=prefix, start_sequence=start,
+                                   format=kwargs['format'], quality=disk_quality,
+                                   compression_level=kwargs['compression_level'],
+                                   webp_lossless=quality is None, _enhanced_output=True)
+                    if merserk_context:
+                        expected_multiplier = multiplier if original_count > 1 else 1
+                        expected_output = (original_count - 1) * expected_multiplier + 1
+                        if context_source == 'Merserk — original frames':
+                            first_selected = max(0, original_count - frame_count) * expected_multiplier
+                            selected_stride = expected_multiplier
+                        else:
+                            first_selected = max(0, expected_output - frame_count)
+                            selected_stride = 1
+                        def observe(index, frame):
+                            # A restarted worker replays the clip from the first frame.
+                            if index == 0:
+                                tail_frames.clear()
+                            if index < first_selected or (index - first_selected) % selected_stride:
+                                return
+                            tensor = (frame.detach().clone().unsqueeze(0) if isinstance(frame, torch.Tensor)
+                                      else torch.from_numpy(np.array(frame, dtype=np.float32) / 255).unsqueeze(0))
+                            if tensor.shape[1:3] != (target.shape[3] * 16, target.shape[4] * 16):
+                                tensor = _resize(tensor, target.shape[4] * 16, target.shape[3] * 16)
+                            tail_frames.append(tensor[0])
+                        options['_frame_observer'] = observe
+                    staged, = VTSMerserkTemporalEnhance().enhance(images, return_type='DiskImage', **options)
+                    del images
+                    output_count = len(staged)
+                else:
+                    images, = VTSMerserkTemporalEnhance().enhance(images, return_type='Tensor', **options)
+                    output_count = len(images)
+                if output_count != original_count:
+                    if original_count <= 1 or output_count < original_count:
+                        raise ValueError('Merserk returned an inconsistent frame count.')
+                    actual, remainder = divmod(output_count - 1, original_count - 1)
+                    if remainder:
+                        raise ValueError('Merserk returned an inconsistent frame count.')
+                if staged is not None and merserk_context and actual != (multiplier if original_count > 1 else 1):
+                    raise ValueError('Merserk returned an unexpected interpolation multiplier for context.')
+            if has_context and not provided:
+                if merserk_context:
+                    if staged is not None:
+                        context_images = torch.stack(tail_frames) if tail_frames else None
+                        tail_frames.clear()
+                    else:
+                        stride = actual if context_source == 'Merserk — original frames' else 1
+                        context_images = images[::stride][-frame_count:].clone()
+                if context_images is None or len(context_images) != frame_count:
+                    raise ValueError('Selected context source has too few frames.')
+                if context_images.shape[1:3] != (target.shape[3] * 16, target.shape[4] * 16):
+                    context_images = _resize(context_images, target.shape[4] * 16, target.shape[3] * 16)
+                model_management.throw_exception_if_processing_interrupted()
+                encoded = vae.encode(context_images)
+                expected = (1, 24, _steps_for_frames(frame_count), *target.shape[3:])
+                if not isinstance(encoded, torch.Tensor) or tuple(encoded.shape) != expected:
+                    raise ValueError('H3 VAE context encoding must produce latent shape %s.' % (expected,))
+                context = {'video': encoded.detach().clone(), 'frame_count': frame_count, 'source_frames': source_frames}
+            context = store_context(context, context_return_type, context_output_dir, context_prefix, context_start_sequence, context_compression_level)
+            if kwargs['return_type'] == 'Tensor':
+                return images, context, actual
+            if staged is not None:
+                # Publish only after context succeeds; each staged file stays on the same filesystem.
+                directory = kwargs['output_dir']
+                for index in range(len(staged)):
+                    filename = f"{prefix}_{start + index:06d}.{staged.format}"
+                    os.replace(os.path.join(staged.output_dir, filename), os.path.join(directory, filename))
+                result = DiskImage(prefix=prefix, start_sequence=start, number_of_images=len(staged),
+                                   output_dir=directory, format=staged.format, image=None,
+                                   compression_level=kwargs['compression_level'], quality=kwargs['quality'])
+                result.shape, result.dtype, result.ndim = staged.shape, staged.dtype, staged.ndim
+                DiskImage._saved_images.add(os.path.join(directory, f"{prefix}_\\d{{6}}\\.{kwargs['format']}"))
+                model_management.soft_empty_cache()
+                return result, context, actual
+            prefix, start = resolve_list_mapped_output_identity(kwargs['prefix'], kwargs['start_sequence'])
+            paths = save_images(image=images, prefix=prefix, start_sequence=start, output_dir=kwargs['output_dir'], format=kwargs['format'], num_workers=kwargs['num_workers'], compression_level=kwargs['compression_level'], quality=kwargs['quality'])
+            result = DiskImage(prefix=prefix, start_sequence=start, number_of_images=len(paths), output_dir=kwargs['output_dir'], format=kwargs['format'], image=images, compression_level=kwargs['compression_level'], quality=kwargs['quality'])
+            model_management.soft_empty_cache()
+            return result, context, actual
+        finally:
+            if staged is not None:
+                shutil.rmtree(staged.output_dir, ignore_errors=True)
+
 
 
 NODE_CLASS_MAPPINGS = {'VTS VAE Decode Enhanced': VTS_VAEDecodeEnhanced}

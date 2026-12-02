@@ -143,7 +143,8 @@ class VTSMerserkTemporalEnhance(ScaleToMinDimensions):
                 crop="disabled", scale_type="small", vsr_quality="Ultra",
                 enable_frame_interpolation=False, interpolation_multiplier=2,
                 format="png", quality=95, compression_level=1, prefix="frame",
-                start_sequence=0, num_workers=1, webp_lossless=True):
+                start_sequence=0, num_workers=1, webp_lossless=True,
+                _frame_observer=None, _enhanced_output=False):
         input_storage = return_type == "Input"
         if return_type == "Input":
             return_type = "DiskImage" if isinstance(images, DiskImage) else "Tensor"
@@ -188,7 +189,8 @@ class VTSMerserkTemporalEnhance(ScaleToMinDimensions):
                 raise ValueError("Sizing produced a zero dimension. Increase the side sizes or reduce divisible_by.")
             if crop not in {"disabled", "center"}:
                 raise ValueError("Crop must be disabled or center.")
-        if not enable_neural_rendering and not interpolate and (tw, th) == (width, height):
+        passthrough = not enable_neural_rendering and not interpolate and (tw, th) == (width, height)
+        if passthrough:
             if (return_type == "Tensor" and isinstance(images, torch.Tensor)) or (return_type == "DiskImage" and isinstance(images, DiskImage) and images.format == format and input_storage):
                 return (images,)
         first = images[0]
@@ -215,7 +217,13 @@ class VTSMerserkTemporalEnhance(ScaleToMinDimensions):
         success = False
         try:
             if return_type == "DiskImage":
-                destination = Path(os.path.expandvars(output_dir)).expanduser() if output_dir.strip() else Path(folder_paths.get_output_directory()) / "merserk_temporal"
+                if _enhanced_output:
+                    # Enhanced's ordinary save_images treats its output path literally.
+                    if not output_dir:
+                        raise FileNotFoundError("Enhanced output directory must not be empty.")
+                    destination = Path(output_dir)
+                else:
+                    destination = Path(os.path.expandvars(output_dir)).expanduser() if output_dir.strip() else Path(folder_paths.get_output_directory()) / "merserk_temporal"
                 destination.mkdir(parents=True, exist_ok=True)
                 saved_directory = Path(tempfile.mkdtemp(prefix="sequence-", dir=destination.resolve()))
                 if num_workers:
@@ -234,7 +242,10 @@ class VTSMerserkTemporalEnhance(ScaleToMinDimensions):
                     raise ValueError("All frames must have identical dimensions and channels.")
                 if enable_scaling and crop == "center":
                     frame = self._center_crop_for_aspect(frame.unsqueeze(0), tw, th)[0]
-                pixels = frame.float().clamp(0, 1).mul(255).round().to(torch.uint8).numpy()
+                pixels = frame.float().clamp(0, 1).mul(255)
+                if not (_enhanced_output and passthrough):
+                    pixels = pixels.round()
+                pixels = pixels.to(torch.uint8).numpy()
                 image = Image.fromarray(pixels)
                 if image.size != upload_size:
                     reduced = image.resize(upload_size, Image.Resampling.LANCZOS)
@@ -253,18 +264,30 @@ class VTSMerserkTemporalEnhance(ScaleToMinDimensions):
                                     jpeg.paste(image, mask=alpha)
                             else:
                                 jpeg.paste(image)
-                            jpeg.save(path, format="JPEG", quality=min(quality, 100), subsampling=0)
+                            if _enhanced_output:
+                                jpeg.save(path, format="JPEG", quality=min(quality, 100), optimize=True)
+                            else:
+                                jpeg.save(path, format="JPEG", quality=min(quality, 100), subsampling=0)
                     elif format == "webp":
                         lossless = webp_lossless or quality == 101
-                        image.save(path, format="WEBP", lossless=lossless, exact=lossless,
-                                   quality=min(quality, 100), method=min(compression_level, 6))
+                        if _enhanced_output:
+                            image.save(path, format="WEBP", lossless=lossless,
+                                       quality=100 if lossless else min(quality, 100), method=min(compression_level, 6))
+                        else:
+                            image.save(path, format="WEBP", lossless=lossless, exact=lossless,
+                                       quality=min(quality, 100), method=min(compression_level, 6))
                     else:
-                        image.save(path, format="PNG", compress_level=compression_level)
+                        image.save(path, format="PNG", compress_level=compression_level,
+                                   **({"optimize": compression_level > 0} if _enhanced_output else {}))
 
             def emit(index, image):
                 model_management.throw_exception_if_processing_interrupted()
                 if image.size != (tw, th):
                     raise ValueError("Merserk returned incorrect frame dimensions.")
+                if _frame_observer is not None:
+                    # Tensor bypass previously encoded the original float frames directly.
+                    source = (first if index == 0 else images[index]) if _enhanced_output and passthrough else image
+                    _frame_observer(index, source)
                 if saved_directory is not None:
                     if writer is None:
                         save_frame(index, image.copy())

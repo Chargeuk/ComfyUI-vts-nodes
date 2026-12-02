@@ -1,4 +1,6 @@
 import importlib.util
+import os
+import tempfile
 import sys
 import types
 import unittest
@@ -6,6 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import torch
+from PIL import Image
 from comfy.cli_args import args
 args.cpu = True
 
@@ -211,6 +214,125 @@ class EnhancedTests(unittest.TestCase):
         self.assertEqual(len(images), (NODE._pixel_frames(17) - 1) * 2 + 1)
         self.assertEqual(actual, 2)
         self.assertIsNone(context)
+
+    def test_streamed_disk_output_keeps_lossless_selected_context_and_cleans_stage(self):
+        fixture_spec = importlib.util.spec_from_file_location('vts_stream_socket_fixture',
+            Path(__file__).with_name('test_merserk_temporal.py'))
+        fixture = importlib.util.module_from_spec(fixture_spec)
+        fixture_spec.loader.exec_module(fixture)
+        socket = fixture.Socket
+        merserk = sys.modules[NODE.VTSMerserkTemporalEnhance.__module__]
+        z = self.z[:, :, :7]
+        source = self.vae.decode(z).reshape(-1, 64, 96, 3)
+        quantized = (source * 255).round() / 255
+        interpolated = torch.stack([quantized[0], *[frame for frame in quantized[1:] for _ in range(2)]])
+        original_save = Image.Image.save
+        for selection, expected in (('Merserk — original frames', quantized[-5:]),
+                                    ('Merserk — interpolated frames', interpolated[-5:])):
+            with self.subTest(selection=selection), tempfile.TemporaryDirectory() as directory:
+                socket.instances=[]; socket.bad_index=False; socket.error_after=None; socket.recovery_failures=1
+                sentinel=Path(directory)/'unrelated.txt'; sentinel.write_text('keep')
+                captured=[]; written_before_upload_completed=[]
+                def encode(images):
+                    captured.append(images.clone())
+                    return torch.zeros(1,24,NODE._steps_for_frames(len(images)),4,6)
+                def save(image, target, *args, **kwargs):
+                    result=original_save(image,target,*args,**kwargs)
+                    if isinstance(target, Path) and target.suffix == '.jpg':
+                        written_before_upload_completed.append(len(socket.instances[-1].frames) < len(source))
+                    return result
+                original_empty = torch.empty
+                def empty(*args, **kwargs):
+                    shape = args[0] if len(args) == 1 and isinstance(args[0], (tuple, list)) else args
+                    if tuple(shape) == (43, 64, 96, 3):
+                        raise AssertionError('whole output allocation')
+                    return original_empty(*args, **kwargs)
+                with patch.object(merserk,'connect',socket), patch.object(self.vae,'encode',side_effect=encode), \
+                     patch.object(torch,'empty',side_effect=empty), \
+                     patch.object(NODE,'save_images',side_effect=AssertionError('bulk save')), \
+                     patch.object(NODE.DiskImage,'materialize',side_effect=AssertionError('disk materialize')), \
+                     patch.object(NODE,'resolve_list_mapped_output_identity',return_value=('mapped_list_000001',7)), \
+                     patch.object(Image.Image,'save',save):
+                    result, context, actual = self.node.decode(self.vae, {'samples':z}, tile_size_x=0,
+                        temporal_size=0, enable_merserk=True, merserk_enable_scaling=False,
+                        merserk_interpolation_multiplier=2, merserk_num_workers=3,
+                        context_source=selection, context_length='5', return_type='DiskImage',
+                        output_dir=directory, prefix='mapped', start_sequence=7, format='jpg',
+                        quality=40, num_workers=0)
+                self.assertEqual((len(result),actual,context['frame_count']),(43,2,5))
+                self.assertEqual(result.output_dir,directory)
+                self.assertEqual(result.prefix,'mapped_list_000001')
+                self.assertEqual(result.start_sequence,7)
+                self.assertEqual(len(list(Path(directory).glob('mapped_list_000001_*.jpg'))),43)
+                self.assertTrue(any(written_before_upload_completed))
+                self.assertTrue(torch.allclose(captured[0],expected,atol=1e-6))
+                self.assertEqual(sentinel.read_text(),'keep')
+                self.assertFalse(list(Path(directory).glob('sequence-*')))
+                self.assertIn(os.path.join(directory,r'mapped_list_000001_\d{6}\.jpg'),NODE.DiskImage._saved_images)
+
+    def test_streamed_passthrough_retains_float_context_and_literal_output_path(self):
+        merserk=sys.modules[NODE.VTSMerserkTemporalEnhance.__module__]
+        z=self.z[:, :, :7]
+        source=self.vae.decode(z).reshape(-1,64,96,3)
+        captured=[]
+        def encode(images):
+            captured.append(images.clone())
+            return torch.zeros(1,24,NODE._steps_for_frames(len(images)),4,6)
+        with tempfile.TemporaryDirectory() as directory:
+            output_dir=str(Path(directory)/'$VTS_STREAM_LITERAL'/'~')
+            with patch.object(merserk,'connect',side_effect=AssertionError('offline pass-through')), \
+                 patch.object(self.vae,'encode',side_effect=encode), \
+                 patch.object(NODE,'save_images',side_effect=AssertionError('bulk save')):
+                result, context, actual = self.node.decode(self.vae, {'samples':z}, tile_size_x=0,
+                    temporal_size=0, enable_merserk=True, merserk_enable_scaling=False,
+                    merserk_enable_neural_rendering=False, context_source='Merserk — original frames',
+                    context_length='5', return_type='DiskImage', output_dir=output_dir,
+                    prefix='passthrough', format='png', num_workers=0)
+            self.assertEqual(actual,1)
+            self.assertEqual(context['frame_count'],5)
+            self.assertTrue(torch.equal(captured[0],source[-5:]))
+            with Image.open(Path(output_dir)/'passthrough_000000.png') as image:
+                actual_pixels=torch.from_numpy(__import__('numpy').array(image))
+            expected_pixels=(source[0].clamp(0,1)*255).to(torch.uint8)
+            self.assertTrue(torch.equal(actual_pixels,expected_pixels))
+            self.assertEqual(result.output_dir,output_dir)
+            self.assertFalse(list(Path(output_dir).glob('sequence-*')))
+
+    def test_streamed_disk_context_failure_does_not_publish(self):
+        fixture_spec = importlib.util.spec_from_file_location('vts_stream_socket_failure',
+            Path(__file__).with_name('test_merserk_temporal.py'))
+        fixture = importlib.util.module_from_spec(fixture_spec); fixture_spec.loader.exec_module(fixture)
+        socket=fixture.Socket
+        socket.instances=[]; socket.bad_index=False; socket.error_after=None; socket.recovery_failures=0
+        merserk=sys.modules[NODE.VTSMerserkTemporalEnhance.__module__]
+        with tempfile.TemporaryDirectory() as directory:
+            sentinel=Path(directory)/'unrelated.txt'; sentinel.write_text('keep')
+            with patch.object(merserk,'connect',socket), patch.object(self.vae,'encode',side_effect=RuntimeError('context failure')):
+                with self.assertRaisesRegex(RuntimeError,'context failure'):
+                    self.node.decode(self.vae, {'samples':self.z[:, :, :7]}, tile_size_x=0, temporal_size=0,
+                        enable_merserk=True, merserk_enable_scaling=False, context_source='Merserk — original frames',
+                        context_length='5', return_type='DiskImage', output_dir=directory, format='png', num_workers=0)
+            self.assertEqual([p.name for p in Path(directory).iterdir()],['unrelated.txt'])
+            self.assertEqual(sentinel.read_text(),'keep')
+
+    def test_streamed_disk_webp_quality_matches_enhanced_output_settings(self):
+        merserk=sys.modules[NODE.VTSMerserkTemporalEnhance.__module__]
+        original_save=Image.Image.save
+        for quality, lossless in ((101,True),(80,False)):
+            with self.subTest(quality=quality), tempfile.TemporaryDirectory() as directory:
+                flags=[]
+                def save(image,target,*args,**kwargs):
+                    if isinstance(target,Path) and target.suffix=='.webp': flags.append(kwargs.get('lossless'))
+                    return original_save(image,target,*args,**kwargs)
+                with patch.object(merserk,'connect',side_effect=AssertionError('offline path')), \
+                     patch.object(Image.Image,'save',save), \
+                     patch.object(NODE,'save_images',side_effect=AssertionError('bulk save')):
+                    result, _, _ = self.node.decode(self.vae, {'samples':self.z[:, :, :1]}, tile_size_x=0,
+                        temporal_size=0, enable_merserk=True, merserk_enable_scaling=False,
+                        merserk_enable_neural_rendering=False, return_type='DiskImage', output_dir=directory,
+                        format='webp', quality=quality, compression_level=3, num_workers=0)
+                self.assertEqual(flags,[lossless])
+                self.assertTrue((Path(directory)/f'{result.prefix}_{result.start_sequence:06d}.webp').is_file())
 
     def test_relay_calls_installed_pipeline_and_preserves_raw_context(self):
         calls = []
