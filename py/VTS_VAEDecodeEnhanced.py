@@ -177,6 +177,11 @@ class VTS_VAEDecodeEnhanced(VTS_VAEDecodeTiled):
             'enable_merserk': ('BOOLEAN', {'default': False}),
         }
         controls = _merserk_inputs()
+        factor_type, factor_options = controls['upscaling_factor']
+        factor_options = dict(factor_options)
+        factor_options['tooltip'] = ('Used only when scaling is enabled and sizing mode is Multiplier. '
+                                     'Values above 1 enlarge frames; 1 or below keeps the original size in this node.')
+        controls['upscaling_factor'] = (factor_type, factor_options)
         controls.pop('enable_frame_interpolation', None)
         controls['interpolation_multiplier'] = ([1, 2, 3, 4, 8], {'default': 1, 'tooltip': '1 disables interpolation; higher values insert frames.'})
         inputs['optional'].update({'merserk_' + name: spec for name, spec in controls.items()})
@@ -280,6 +285,10 @@ class VTS_VAEDecodeEnhanced(VTS_VAEDecodeTiled):
             context_images = images[-frame_count:].clone()
         actual = 1
         if enable_merserk:
+            # Enhanced uses Multiplier only for enlargement; other Merserk stages remain independent.
+            if (options.get('enable_scaling', True) and options.get('sizing_mode', 'Scale to Min') == 'Multiplier'
+                    and float(options.get('upscaling_factor', 1.0)) <= 1.0):
+                options['enable_scaling'] = False
             original_count = len(images)
             model_management.throw_exception_if_processing_interrupted()
             images, = VTSMerserkTemporalEnhance().enhance(images, return_type='Tensor', **options)

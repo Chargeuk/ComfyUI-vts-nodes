@@ -163,6 +163,41 @@ class EnhancedTests(unittest.TestCase):
         self.assertEqual(count, NODE._pixel_frames(17))
         self.assertNotEqual(count, self.vae.upscale_ratio[0](17))
 
+    def test_merserk_multiplier_scaling_only_enlarges_in_enhanced(self):
+        cases = (
+            ({'merserk_sizing_mode': 'Multiplier', 'merserk_upscaling_factor': 0.5}, False),
+            ({'merserk_sizing_mode': 'Multiplier', 'merserk_upscaling_factor': 1.0}, False),
+            ({'merserk_sizing_mode': 'Multiplier'}, False),
+            ({'merserk_sizing_mode': 'Multiplier', 'merserk_upscaling_factor': 2.0}, None),
+            ({'merserk_sizing_mode': 'Scale to Min', 'merserk_upscaling_factor': 0.5}, None),
+            ({'merserk_enable_scaling': False, 'merserk_sizing_mode': 'Multiplier',
+              'merserk_upscaling_factor': 2.0}, False),
+            ({}, None),
+        )
+        for options, scaling in cases:
+            with self.subTest(options=options), patch.object(NODE.VTSMerserkTemporalEnhance, 'enhance',
+                                                            side_effect=lambda images, **kw: (images,)) as enhance:
+                images, _, actual = self.node.decode(self.vae, {'samples': self.z[:, :, :1]},
+                    tile_size_x=0, temporal_size=0, enable_merserk=True,
+                    merserk_enable_neural_rendering=False, merserk_interpolation_multiplier=2,
+                    return_type='Tensor', **options)
+                passed=enhance.call_args.kwargs
+                self.assertEqual(passed.get('enable_scaling'), scaling)
+                self.assertFalse(passed['enable_neural_rendering'])
+                self.assertTrue(passed['enable_frame_interpolation'])
+                self.assertEqual(passed['interpolation_multiplier'], 2)
+                self.assertEqual(tuple(images.shape[1:3]), (64, 96))
+                self.assertEqual(actual, 1)
+
+    def test_enhanced_scaling_tooltip_does_not_change_standalone(self):
+        with patch.object(NODE.folder_paths, 'get_filename_list', return_value=[]):
+            enhanced = self.node.INPUT_TYPES()['optional']['merserk_upscaling_factor'][1]
+        standalone = NODE.VTSMerserkTemporalEnhance.INPUT_TYPES()['required']['upscaling_factor'][1]
+        self.assertIn('1 or below keeps the original size', enhanced['tooltip'])
+        self.assertIn('0.5 halves each side', standalone['tooltip'])
+        for key in ('default', 'min', 'max', 'step'):
+            self.assertEqual(enhanced[key], standalone[key])
+
     def test_relay_skip_and_merserk_interpolation(self):
         def interpolate(images, **kw):
             self.assertTrue(kw['enable_frame_interpolation'])
