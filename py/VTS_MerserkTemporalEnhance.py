@@ -545,7 +545,8 @@ class VTSMerserkTemporalEnhance(ScaleToMinDimensions):
                         try:
                             # Each reservation is made in ordinal order. At most three
                             # futures exist beyond the frame currently owned by sender.
-                            with ThreadPoolExecutor(max_workers=2, thread_name_prefix='vts-temporal-png') as encoders:
+                            # Keep all three lookahead reservations encoding concurrently.
+                            with ThreadPoolExecutor(max_workers=3, thread_name_prefix='vts-temporal-png') as encoders:
                                 next_index = 0
                                 while next_index < min(count, 3):
                                     pending_png.append(encoders.submit(encode, next_index))

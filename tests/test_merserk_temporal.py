@@ -638,10 +638,14 @@ class ParallelUploadTests(unittest.TestCase):
                 for interpolate in (False, True):
                     with self.subTest(direct=direct, limit=limit, interpolate=interpolate), tempfile.TemporaryDirectory() as directory:
                         later_done = module.threading.Event()
+                        first_three_started = module.threading.Barrier(3, timeout=5)
                         completion = []
                         def save(image, fp, *args, **kwargs):
                             if module.threading.current_thread().name.startswith('vts-temporal-png'):
                                 ordinal = image.getpixel((0, 0))[0]
+                                # All three initial reservations must encode at once.
+                                if ordinal < 3:
+                                    first_three_started.wait()
                                 if ordinal == 0 and not later_done.wait(5):
                                     raise AssertionError('later PNG did not finish')
                                 result = original_save(image, fp, *args, **kwargs)
