@@ -29,9 +29,13 @@ app.registerExtension({
             const sizing = index("merserk_sizing_mode");
             const policy = index("latent_device_policy");
             const device = index("latent_device");
+            const stabilization = index("merserk_gpu_stabilization");
+            // The new trailing widget does not belong to the older direct-output migration.
+            const oldWidgetCount = stabilization === widgets.length - 1 ? stabilization : widgets.length;
             if (direct < 0 || server !== direct + 1 || factor !== direct + 2 || sizing < factor
-                    || policy <= sizing || device !== policy + 1 || device !== widgets.length - 1
-                    || (values.length !== widgets.length - 1 && values.length !== widgets.length)) return result;
+                    || policy <= sizing || device !== policy + 1 || device !== oldWidgetCount - 1
+                    || (values.length !== oldWidgetCount - 1 && values.length !== oldWidgetCount
+                        && values.length !== widgets.length)) return result;
             const linked = name => (info.inputs ?? []).some(input =>
                 (input.name === name || input.widget?.name === name) && input.link != null);
             if (typeof values[direct] === "boolean"
@@ -40,6 +44,7 @@ app.registerExtension({
                 this.vtsEnhancedDirectSchemaKnown = true;
                 return result;
             }
+            if (stabilization === widgets.length - 1 && values.length === widgets.length) return result;
             const old = name => values[index(name) - 1];
             const oldServer = values[direct];
             const isServer = typeof oldServer === "string" && oldServer.length > 0
@@ -58,7 +63,7 @@ app.registerExtension({
                 || oldDevice == null && linked("latent_device");
             // A full-length old array can have one UI-padded final widget. Only
             // discard it when it matches the old device or the new default.
-            const padded = values.length === widgets.length;
+            const padded = values.length === oldWidgetCount;
             const padding = values[values.length - 1];
             const validPadding = !padded || padding === oldDevice
                 || padding === this.vtsEnhancedDefaults?.get("latent_device");
@@ -68,7 +73,7 @@ app.registerExtension({
             // linked inputs and their link IDs are left untouched.
             this.vtsEnhancedDirectSchemaKnown = true;
             widgets[direct].value = false;
-            for (let i = direct + 1; i < widgets.length; i++) widgets[i].value = values[i - 1];
+            for (let i = direct + 1; i < oldWidgetCount; i++) widgets[i].value = values[i - 1];
             return result;
         };
         const onSerialize = nodeType.prototype.onSerialize;

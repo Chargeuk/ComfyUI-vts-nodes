@@ -27,9 +27,9 @@ vm.runInNewContext(source, {app: {registerExtension(value) { extension = value; 
         ["merserk_vsr_quality","Ultra"], ["merserk_interpolation_multiplier",2], ["merserk_webp_lossless",true],
         ["merserk_num_workers",1], ["context_return_type","DiskLatent"], ["context_output_dir","./saved/context"],
         ["context_prefix","context"], ["context_start_sequence",12], ["context_compression_level",7],
-        ["latent_device_policy","Original"], ["latent_device","cpu"],
+        ["latent_device_policy","Original"], ["latent_device","cpu"], ["merserk_gpu_stabilization",false],
     ];
-    assert.equal(entries.length, 56);
+    assert.equal(entries.length, 57);
     assert.equal(entries[21][0], "merserk_direct_disk_write");
     assert.equal(entries[39][0], "merserk_sizing_mode");
     assert.equal(entries[54][0], "latent_device_policy");
@@ -43,7 +43,7 @@ vm.runInNewContext(source, {app: {registerExtension(value) { extension = value; 
     Node.prototype.onSerialize = function () { serialized++; };
     await extension.beforeRegisterNodeDef(Node, {name:"VTS VAE Decode Enhanced"});
     const current = entries.map(([, value]) => value);
-    const legacy = current.filter((_, i) => i !== 21);
+    const legacy = current.filter((_, i) => i !== 21 && i !== 56);
     function load(values, inputs = [], properties = {}) {
         const node = new Node();
         node.inputs = inputs;
@@ -82,7 +82,7 @@ vm.runInNewContext(source, {app: {registerExtension(value) { extension = value; 
     assert.deepEqual(valuesOf(load(aligned)), aligned);
     const ambiguous = [...legacy, "unexpected padding"];
     const untouched = load(ambiguous);
-    assert.deepEqual(valuesOf(untouched), ambiguous);
+    assert.deepEqual(valuesOf(untouched), [...ambiguous, false]);
     const saved = {}; untouched.onSerialize(saved);
     assert.equal(saved.properties?.vts_enhanced_direct_schema, undefined);
     function Standalone() {}

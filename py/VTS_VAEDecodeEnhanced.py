@@ -208,6 +208,7 @@ class VTS_VAEDecodeEnhanced(VTS_VAEDecodeTiled):
         options = {name: kwargs.pop('merserk_' + name) for name in _merserk_inputs() if 'merserk_' + name in kwargs}
         options.setdefault('server_url', 'http://127.0.0.1:7865')
         direct_disk_write = kwargs.pop('merserk_direct_disk_write', False)
+        options['gpu_stabilization'] = kwargs.pop('merserk_gpu_stabilization', False)
         multiplier = int(options.pop('interpolation_multiplier', 1))
         if multiplier not in (1, 2, 3, 4, 8):
             raise ValueError('Merserk interpolation multiplier must be 1, 2, 3, 4 or 8.')
@@ -426,6 +427,16 @@ class VTS_VAEDecodeEnhanced(VTS_VAEDecodeTiled):
                 shutil.rmtree(staged.output_dir, ignore_errors=True)
 
 
+
+# Append after the latent decorator's controls to keep existing widget positions.
+_enhanced_inputs = VTS_VAEDecodeEnhanced.INPUT_TYPES.__func__
+@classmethod
+def _inputs_with_gpu_stabilization(cls):
+    inputs = _enhanced_inputs(cls)
+    inputs['optional']['merserk_gpu_stabilization'] = ('BOOLEAN', {
+        'default': False, 'tooltip': 'Experimental: use GPU temporal stabilization when supported. Merserk falls back to CPU stabilization if unavailable.'})
+    return inputs
+VTS_VAEDecodeEnhanced.INPUT_TYPES = _inputs_with_gpu_stabilization
 
 NODE_CLASS_MAPPINGS = {'VTS VAE Decode Enhanced': VTS_VAEDecodeEnhanced}
 NODE_DISPLAY_NAME_MAPPINGS = {'VTS VAE Decode Enhanced': 'VAE Decode VTS (Enhanced)'}

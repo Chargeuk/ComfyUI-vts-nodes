@@ -63,6 +63,9 @@ class EnhancedTests(unittest.TestCase):
         for name in ('relayvsr_model', 'relayvsr_vae', 'relayvsr_seed', 'relayvsr_detail'):
             self.assertIn(name, optional)
         self.assertEqual(optional['merserk_direct_disk_write'][1]['default'], False)
+        self.assertEqual(optional['merserk_gpu_stabilization'][1]['default'], False)
+        self.assertEqual(list(optional)[-1], 'merserk_gpu_stabilization')
+        self.assertNotIn('gpu_stabilization', NODE.VTSMerserkTemporalEnhance.INPUT_TYPES()['optional'])
         self.assertEqual(optional['merserk_server_url'][1]['default'], 'http://127.0.0.1:7865')
         self.assertEqual(NODE.VTSMerserkTemporalEnhance.INPUT_TYPES()['required']['server_url'][1]['default'], 'http://192.168.1.1:7865')
         self.assertNotIn('merserk_enable_frame_interpolation', optional)
@@ -168,6 +171,13 @@ class EnhancedTests(unittest.TestCase):
         _, _, count, _ = NODE._forecast(self.vae, self.z, False)
         self.assertEqual(count, NODE._pixel_frames(17))
         self.assertNotEqual(count, self.vae.upscale_ratio[0](17))
+
+    def test_gpu_stabilization_is_forwarded_to_merserk(self):
+        with patch.object(NODE.VTSMerserkTemporalEnhance, 'enhance', side_effect=lambda images, **kw: (images,)) as enhance:
+            self.node.decode(self.vae, {'samples': self.z}, tile_size_x=0, tile_size_y=0,
+                             temporal_size=0, enable_merserk=True, merserk_gpu_stabilization=True,
+                             return_type='Tensor')
+        self.assertTrue(enhance.call_args.kwargs['gpu_stabilization'])
 
     def test_merserk_multiplier_scaling_only_enlarges_in_enhanced(self):
         cases = (

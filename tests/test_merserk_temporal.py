@@ -20,6 +20,8 @@ class Socket:
     bad_index=False
     error_after=None
     recovery_failures=0
+    ready_fields={}
+    result_fields={}
     def __init__(self,*args,**kwargs):
         self.messages=Queue(); self.frames=[]; self.closed=False; self.header=None
         self.instances.append(self)
@@ -44,11 +46,11 @@ class Socket:
                 self.output_count=(value['frame_count']-1)*self.multiplier+1
                 self.sent=0
                 self.messages.put(json.dumps(dict(type='ready',version=value['version'],chunk_bytes=module.CHUNK_BYTES,
-                    output_count=self.output_count,width=value['target_width'],height=value['target_height'],channels=value['channels'])))
+                    output_count=self.output_count,width=value['target_width'],height=value['target_height'],channels=value['channels'], **self.ready_fields)))
             elif value.get('type')=='frame':
                 self.header=value; self.data=bytearray()
             elif value.get('type')=='end':
-                self.messages.put(json.dumps(dict(type='done',stats={'frames':len(self.frames),'output_frames':self.sent})))
+                self.messages.put(json.dumps(dict(type='done',stats={'frames':len(self.frames),'output_frames':self.sent}, **self.result_fields)))
             return
         self.data.extend(data)
         if len(self.data)==self.header['bytes']:
@@ -66,13 +68,14 @@ class Socket:
                     self.messages.put(payload[offset:offset+module.CHUNK_BYTES])
                 self.sent+=1
             if self.setup['version']==2:
-                self.messages.put(json.dumps(dict(type='frame_done',index=self.header['index'])))
+                self.messages.put(json.dumps(dict(type='frame_done',index=self.header['index'], **self.result_fields)))
 
 
 
 class TemporalNodeTests(unittest.TestCase):
     def setUp(self):
         Socket.instances=[]; Socket.bad_index=False; Socket.error_after=None; Socket.recovery_failures=0
+        Socket.ready_fields={}; Socket.result_fields={}
         self.node=module.VTSMerserkTemporalEnhance()
         self.images=torch.rand(3,96,128,4)
         self.images[...,3]=180/255
@@ -173,6 +176,24 @@ class TemporalNodeTests(unittest.TestCase):
         self.assertNotIn('iterations',connection.setup['parameters'])
         np.testing.assert_allclose(result.numpy(),self.images.mul(255).round().numpy()/255,atol=1e-7)
         self.assertTrue(connection.closed)
+    def test_gpu_stabilization_request_and_late_fallback(self):
+        self.run_node()
+        self.assertNotIn('gpu_stabilization', Socket.instances[-1].setup)
+        Socket.ready_fields={'stabilization_backend': 'native_gpu_residual'}
+        Socket.result_fields={'stabilization_backend': 'host_final_composed_residual',
+                              'stabilization_fallback_reason': 'GPU unavailable'}
+        with self.assertLogs(module.LOG, level='INFO') as logs:
+            self.run_node(gpu_stabilization=True, enable_frame_interpolation=True)
+        setup=Socket.instances[-1].setup
+        self.assertIs(setup['gpu_stabilization'], True)
+        self.assertTrue(setup['enable_frame_interpolation'])
+        self.assertTrue(any('native_gpu_residual' in line for line in logs.output))
+        self.assertTrue(any('host_final_composed_residual' in line and 'GPU unavailable' in line for line in logs.output))
+
+    def test_gpu_stabilization_does_not_change_non_neural_requests(self):
+        self.run_node(gpu_stabilization=True, enable_neural_rendering=False, enable_frame_interpolation=True)
+        self.assertNotIn('gpu_stabilization', Socket.instances[-1].setup)
+
     def test_mixed_resize_and_reversed_limits(self):
         result=self.run_node(enable_scaling=True,scale_type='large',smallMaxSize=192,largeMaxSize=64)
         self.assertEqual(tuple(result.shape),(3,64,192,4))
@@ -379,12 +400,13 @@ class DirectSocket(Socket):
                     else:
                         image.save(path)
                     self.sent += 1
-            self.messages.put(json.dumps(dict(type='frame_done', index=99 if self.wrong_order else self.header['index'], written=self.sent)))
+            self.messages.put(json.dumps(dict(type='frame_done', index=99 if self.wrong_order else self.header['index'], written=self.sent, **self.result_fields)))
 
 
 class DirectOutputTests(unittest.TestCase):
     def setUp(self):
         DirectSocket.instances = []
+        DirectSocket.result_fields = {}
         DirectSocket.mismatch = DirectSocket.wrong_order = DirectSocket.missing_output = False
         self.images = torch.rand(2, 64, 64, 3)
         self.node = module.VTSMerserkTemporalEnhance()
@@ -400,14 +422,17 @@ class DirectOutputTests(unittest.TestCase):
             self.assertEqual(Socket.instances[-1].setup['version'], 1)
 
     def test_formats_names_settings_and_lossless_selected_context(self):
+        DirectSocket.result_fields = {'stabilization_backend': 'host_final_composed_residual',
+                                      'stabilization_fallback_reason': 'GPU unavailable'}
         for fmt, quality in [('jpg', 87), ('png', 95), ('webp', 101)]:
             with self.subTest(fmt=fmt), tempfile.TemporaryDirectory() as directory, \
                  patch.object(module, 'connect', DirectSocket), patch.object(module, '_windows_path', str):
                 observed = []
                 result = self.run_direct(directory, _direct_disk_write=True, format=fmt, quality=quality,
                     prefix='mapped', start_sequence=12, compression_level=3, enable_frame_interpolation=True,
-                    interpolation_multiplier=2, _direct_tail_indices=[0, 2],
+                    interpolation_multiplier=2, gpu_stabilization=True, _direct_tail_indices=[0, 2],
                     _frame_observer=lambda index, image: observed.append((index, np.array(image))))
+                self.assertIs(DirectSocket.instances[-1].setup['gpu_stabilization'], True)
                 setup = DirectSocket.instances[-1].setup['direct_output']
                 self.assertEqual((setup['format'], setup['quality'], setup['compression_level']), (fmt, quality, 3))
                 self.assertEqual([x[0] for x in observed], [0, 2])
