@@ -17,7 +17,8 @@ if _node_dir not in sys.path:
 from VTS_VAEDecodeTiled import VTS_VAEDecodeTiled
 from VTS_VAEDecodeTiledColourMatch import _context_video, _fast_decoder_class, _merserk_inputs, _offload_fast_model
 from VTS_MiniMaxH3MotionContext import FRAME_PER_TOKEN, _context_length, _pixel_frames, _resize, _steps_for_frames
-from VTS_MerserkTemporalEnhance import VTSMerserkTemporalEnhance
+from VTS_MerserkTemporalEnhance import (VTSMerserkTemporalEnhance, MerserkStartupError,
+                                         MerserkInterpolationUnavailable)
 from vtsUtils import DiskImage, ensure_image_output_defaults, resolve_list_mapped_output_identity, save_images
 from vts_latent_nodes import disk_latent_node
 from vts_h3_context import context_controls, store_context
@@ -180,6 +181,8 @@ class VTS_VAEDecodeEnhanced(VTS_VAEDecodeTiled):
             'merserk_direct_disk_write': ('BOOLEAN', {'default': False, 'tooltip': 'Let a compatible Merserk server write final DiskImage files directly to a shared output folder.'}),
         }
         controls = _merserk_inputs()
+        server_type, server_options = controls['server_url']
+        controls['server_url'] = (server_type, dict(server_options, default='http://127.0.0.1:7865'))
         factor_type, factor_options = controls['upscaling_factor']
         factor_options = dict(factor_options)
         factor_options['tooltip'] = ('Used only when scaling is enabled and sizing mode is Multiplier. '
@@ -203,6 +206,7 @@ class VTS_VAEDecodeEnhanced(VTS_VAEDecodeTiled):
                context_prefix='VAE_Decode_VTS_(Enhanced)', context_start_sequence=0,
                context_compression_level=3, **kwargs):
         options = {name: kwargs.pop('merserk_' + name) for name in _merserk_inputs() if 'merserk_' + name in kwargs}
+        options.setdefault('server_url', 'http://127.0.0.1:7865')
         direct_disk_write = kwargs.pop('merserk_direct_disk_write', False)
         multiplier = int(options.pop('interpolation_multiplier', 1))
         if multiplier not in (1, 2, 3, 4, 8):
@@ -310,34 +314,65 @@ class VTS_VAEDecodeEnhanced(VTS_VAEDecodeTiled):
                                    compression_level=kwargs['compression_level'],
                                    webp_lossless=quality is None, _enhanced_output=True,
                                    _direct_disk_write=direct_disk_write)
-                    if merserk_context:
-                        expected_multiplier = multiplier if original_count > 1 else 1
-                        expected_output = (original_count - 1) * expected_multiplier + 1
-                        if context_source == 'Merserk — original frames':
-                            first_selected = max(0, original_count - frame_count) * expected_multiplier
-                            selected_stride = expected_multiplier
-                        else:
-                            first_selected = max(0, expected_output - frame_count)
-                            selected_stride = 1
-                        def observe(index, frame):
-                            # A restarted worker replays the clip from the first frame.
-                            if index == 0:
-                                tail_frames.clear()
-                            if index < first_selected or (index - first_selected) % selected_stride:
-                                return
-                            tensor = (frame.detach().clone().unsqueeze(0) if isinstance(frame, torch.Tensor)
-                                      else torch.from_numpy(np.array(frame, dtype=np.float32) / 255).unsqueeze(0))
-                            if tensor.shape[1:3] != (target.shape[3] * 16, target.shape[4] * 16):
-                                tensor = _resize(tensor, target.shape[4] * 16, target.shape[3] * 16)
-                            tail_frames.append(tensor[0])
-                        options['_frame_observer'] = observe
-                        if direct_disk_write:
-                            options['_direct_tail_indices'] = list(range(first_selected, expected_output, selected_stride))
-                    staged, = VTSMerserkTemporalEnhance().enhance(images, return_type='DiskImage', **options)
+                def select_tail():
+                    # Retry selection follows the effective multiplier, not the
+                    # originally requested interpolation setting.
+                    tail_frames.clear()
+                    if not (kwargs['return_type'] == 'DiskImage' and merserk_context):
+                        return
+                    expected_multiplier = multiplier if original_count > 1 else 1
+                    expected_output = (original_count - 1) * expected_multiplier + 1
+                    if context_source == 'Merserk — original frames':
+                        first_selected = max(0, original_count - frame_count) * expected_multiplier
+                        selected_stride = expected_multiplier
+                    else:
+                        first_selected = max(0, expected_output - frame_count)
+                        selected_stride = 1
+                    def observe(index, frame):
+                        if index == 0:
+                            tail_frames.clear()
+                        if index < first_selected or (index - first_selected) % selected_stride:
+                            return
+                        tensor = (frame.detach().clone().unsqueeze(0) if isinstance(frame, torch.Tensor)
+                                  else torch.from_numpy(np.array(frame, dtype=np.float32) / 255).unsqueeze(0))
+                        if tensor.shape[1:3] != (target.shape[3] * 16, target.shape[4] * 16):
+                            tensor = _resize(tensor, target.shape[4] * 16, target.shape[3] * 16)
+                        tail_frames.append(tensor[0])
+                    options['_frame_observer'] = observe
+                    if direct_disk_write:
+                        options['_direct_tail_indices'] = list(range(first_selected, expected_output, selected_stride))
+
+                def run_merserk():
+                    select_tail()
+                    return VTSMerserkTemporalEnhance().enhance(images, return_type=kwargs['return_type'], **options)[0]
+
+                try:
+                    try:
+                        result_images = run_merserk()
+                    except MerserkInterpolationUnavailable:
+                        if multiplier == 1:
+                            raise
+                        LOG.warning('Merserk frame generation is unavailable; retrying without interpolation on the configured server.')
+                        multiplier = 1
+                        options['enable_frame_interpolation'] = False
+                        result_images = run_merserk()
+                except MerserkStartupError as exc:
+                    LOG.warning('Merserk could not start (%s); continuing with incoming frames.', exc)
+                    multiplier = 1
+                    options.update(enable_frame_interpolation=False, enable_scaling=False,
+                                   enable_neural_rendering=False, _direct_disk_write=False)
+                    # The disk path streams the existing frames through its local
+                    # writer; Tensor can retain the incoming batch directly.
+                    if kwargs['return_type'] == 'DiskImage':
+                        result_images = run_merserk()
+                    else:
+                        result_images = images
+                if kwargs['return_type'] == 'DiskImage':
+                    staged = result_images
                     del images
                     output_count = len(staged)
                 else:
-                    images, = VTSMerserkTemporalEnhance().enhance(images, return_type='Tensor', **options)
+                    images = result_images
                     output_count = len(images)
                 if output_count != original_count:
                     if original_count <= 1 or output_count < original_count:

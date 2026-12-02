@@ -21,6 +21,7 @@ import torch
 from PIL import Image
 from tqdm.auto import tqdm
 from websockets.sync.client import connect
+from websockets.exceptions import ConnectionClosed, InvalidHandshake, InvalidURI
 
 import folder_paths
 from comfy import model_management
@@ -34,6 +35,25 @@ from vts_image_sizing import ScaleToMinDimensions
 
 CHUNK_BYTES = 256 * 1024
 LOG = logging.getLogger(__name__)
+
+
+class MerserkServerError(RuntimeError):
+    def __init__(self, message, code=None):
+        super().__init__('Merserk: ' + message)
+        self.message = message
+        self.code = code
+
+
+class MerserkStartupError(RuntimeError):
+    """The remote service could not be reached or started before upload."""
+
+
+class MerserkStartupTimeout(MerserkStartupError, TimeoutError):
+    """The service did not become ready before the deadline."""
+
+
+class MerserkInterpolationUnavailable(MerserkStartupError):
+    """The remote service reported frame generation unavailable before upload."""
 
 
 def _windows_path(path):
@@ -84,9 +104,16 @@ def _sequence_connection(url, setup, direct, stage, timeout):
         # Discard everything created by this proven-owned preflight before fallback.
         shutil.rmtree(stage)
         stage.mkdir()
-    with connect(url, **options) as socket:
-        socket.send(json.dumps(setup))
-        yield socket, False
+    opened = False
+    try:
+        with connect(url, **options) as socket:
+            socket.send(json.dumps(setup))
+            opened = True
+            yield socket, False
+    except (OSError, TimeoutError, ConnectionClosed, InvalidHandshake, InvalidURI) as exc:
+        if opened:
+            raise
+        raise MerserkStartupError('Could not connect to the configured Merserk service.') from exc
 
 
 class MerserkWorkerRestarted(RuntimeError):
@@ -166,14 +193,20 @@ class VTSMerserkTemporalEnhance(ScaleToMinDimensions):
         if value.get("type") == "error":
             if value.get("code") == "NEURAL_WORKER_RESTARTED":
                 raise MerserkWorkerRestarted(value.get("message", "Neural worker restarted"))
-            raise RuntimeError("Merserk: " + value.get("message", "sequence failed"))
+            raise MerserkServerError(value.get("message", "sequence failed"), value.get("code"))
         return value
 
     @classmethod
     def _ready(cls, socket, timeout_seconds):
         # Queue heartbeats extend the readiness wait, never a rendering timeout.
         while True:
-            message = cls._message(socket, time.monotonic() + timeout_seconds)
+            try:
+                message = cls._message(socket, time.monotonic() + timeout_seconds)
+            except MerserkServerError as exc:
+                reason = str(exc.message).splitlines()[0][:200] if str(exc.message).splitlines() else 'Sequence startup failed.'
+                if reason.startswith('DLSS Frame Generation is unavailable'):
+                    raise MerserkInterpolationUnavailable('Merserk: ' + reason) from exc
+                raise MerserkStartupError('Merserk: ' + reason) from exc
             if message.get("type") != "queued":
                 return message
             position = message.get("position")
@@ -389,9 +422,13 @@ class VTSMerserkTemporalEnhance(ScaleToMinDimensions):
                     with prepare(index) as image:
                         emit(index, image)
             else:
-                address = urlsplit(server_url.strip().rstrip('/'))
-                if address.scheme not in ('http', 'https', 'ws', 'wss') or not address.netloc or address.query or address.fragment:
-                    raise ValueError("Enter the Merserk server URL, for example http://192.168.1.1:7865.")
+                try:
+                    address = urlsplit(server_url.strip().rstrip('/'))
+                    if address.scheme not in ('http', 'https', 'ws', 'wss') or not address.netloc or not address.hostname or address.query or address.fragment:
+                        raise ValueError('Invalid server URL.')
+                    _ = address.port
+                except (ValueError, AttributeError) as exc:
+                    raise MerserkStartupError('Invalid Merserk server URL.') from exc
                 url = urlunsplit(('wss' if address.scheme in ('https','wss') else 'ws', address.netloc,
                     address.path.rstrip('/') + '/vts/enhance_sequence', '', ''))
                 setup = dict(version=2 if interpolate else 1, queue_status=True, width=upload_size[0], height=upload_size[1], target_width=tw,
@@ -403,7 +440,12 @@ class VTSMerserkTemporalEnhance(ScaleToMinDimensions):
                 # Version 3 always carries the v2 interpolation controls.
                 with _sequence_connection(url, setup, direct, saved_directory, timeout_seconds) as (socket, direct_active), \
                      ThreadPoolExecutor(max_workers=1, thread_name_prefix='vts-temporal-upload') as loader:
-                    ready = self._ready(socket, timeout_seconds)
+                    try:
+                        ready = self._ready(socket, timeout_seconds)
+                    except TimeoutError as exc:
+                        raise MerserkStartupTimeout('Merserk did not become ready before upload.') from exc
+                    except (OSError, ConnectionClosed) as exc:
+                        raise MerserkStartupError('Merserk did not become ready before upload.') from exc
                     expected = dict(type='ready',version=3 if direct_active else setup['version'],output_count=output_count,
                                     width=tw,height=th,channels=channels,chunk_bytes=CHUNK_BYTES)
                     if any(ready.get(k) != v for k,v in expected.items()) or (direct_active and ready.get('direct_output') is not True):

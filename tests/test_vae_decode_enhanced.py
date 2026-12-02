@@ -63,6 +63,8 @@ class EnhancedTests(unittest.TestCase):
         for name in ('relayvsr_model', 'relayvsr_vae', 'relayvsr_seed', 'relayvsr_detail'):
             self.assertIn(name, optional)
         self.assertEqual(optional['merserk_direct_disk_write'][1]['default'], False)
+        self.assertEqual(optional['merserk_server_url'][1]['default'], 'http://127.0.0.1:7865')
+        self.assertEqual(NODE.VTSMerserkTemporalEnhance.INPUT_TYPES()['required']['server_url'][1]['default'], 'http://192.168.1.1:7865')
         self.assertNotIn('merserk_enable_frame_interpolation', optional)
         self.assertEqual(optional['merserk_interpolation_multiplier'][0], [1, 2, 3, 4, 8])
 
@@ -314,6 +316,162 @@ class EnhancedTests(unittest.TestCase):
                 self.assertTrue(torch.allclose(captured[0], expected, atol=1e-6))
                 self.assertEqual({path.name for path in Path(directory).iterdir()},
                                  {f'mapped_list_000001_{number:06d}.{fmt}' for number in range(7, 50)})
+
+    def test_unavailable_frame_generation_retries_same_direct_server_without_upload(self):
+        fixture_spec = importlib.util.spec_from_file_location('vts_retry_socket_fixture',
+            Path(__file__).with_name('test_merserk_temporal.py'))
+        fixture = importlib.util.module_from_spec(fixture_spec)
+        fixture_spec.loader.exec_module(fixture)
+        class StartupSocket(fixture.DirectSocket):
+            instances = []
+            def send(self, data):
+                if isinstance(data, str):
+                    import json
+                    value = json.loads(data)
+                    if value.get('type') == 'direct_confirm' and len(self.instances) == 1:
+                        self.messages.put(json.dumps(dict(type='error', message='DLSS Frame Generation is unavailable: test')))
+                        return
+                return super().send(data)
+        merserk = sys.modules[NODE.VTSMerserkTemporalEnhance.__module__]
+        z = self.z[:, :, :7]
+        expected = (self.vae.decode(z).reshape(-1, 64, 96, 3) * 255).round() / 255
+        captured = []
+        def encode(images):
+            captured.append(images.clone())
+            return torch.zeros(1, 24, NODE._steps_for_frames(len(images)), 4, 6)
+        with tempfile.TemporaryDirectory() as directory, patch.object(merserk, 'connect', StartupSocket), \
+             patch.object(merserk, '_windows_path', str), patch.object(self.vae, 'encode', side_effect=encode):
+            result, context, actual = self.node.decode(self.vae, {'samples': z}, tile_size_x=0,
+                temporal_size=0, enable_merserk=True, merserk_direct_disk_write=True,
+                merserk_server_url='http://configured-host:7865', merserk_enable_scaling=False,
+                merserk_interpolation_multiplier=2, context_source='Merserk — interpolated frames',
+                context_length='5', return_type='DiskImage', output_dir=directory, format='png', num_workers=0)
+            self.assertEqual(len(StartupSocket.instances), 2)
+            first, second = StartupSocket.instances
+            self.assertEqual(first.frames, [])
+            self.assertTrue(first.setup['enable_frame_interpolation'])
+            self.assertFalse(second.setup['enable_frame_interpolation'])
+            self.assertTrue(second.setup['enable_neural_rendering'])
+            self.assertEqual(second.setup['direct_output']['tail_indices'], [17, 18, 19, 20, 21])
+            self.assertEqual((len(result), actual, context['frame_count']), (22, 1, 5))
+            self.assertTrue(torch.allclose(captured[0], expected[-5:], atol=1e-6))
+
+    def test_legacy_frame_generation_startup_retries_before_upload(self):
+        fixture_spec = importlib.util.spec_from_file_location('vts_legacy_retry_fixture',
+            Path(__file__).with_name('test_merserk_temporal.py'))
+        fixture = importlib.util.module_from_spec(fixture_spec)
+        fixture_spec.loader.exec_module(fixture)
+        class StartupSocket(fixture.Socket):
+            instances = []
+            def __init__(self, *args, **kwargs):
+                self.url = args[0]
+                super().__init__(*args, **kwargs)
+            def send(self, data):
+                if isinstance(data, str):
+                    import json
+                    value = json.loads(data)
+                    if value.get('version') == 2 and len(self.instances) == 1:
+                        self.setup = value
+                        self.messages.put(json.dumps(dict(type='error', message='DLSS Frame Generation is unavailable: test')))
+                        return
+                return super().send(data)
+        merserk = sys.modules[NODE.VTSMerserkTemporalEnhance.__module__]
+        z = self.z[:, :, :2]
+        with patch.object(merserk, 'connect', StartupSocket):
+            result, _, actual = self.node.decode(self.vae, {'samples': z}, tile_size_x=0,
+                temporal_size=0, enable_merserk=True, merserk_server_url='http://configured-host:7865',
+                merserk_enable_scaling=False, merserk_interpolation_multiplier=2, return_type='Tensor')
+        first, second = StartupSocket.instances
+        self.assertEqual(first.frames, [])
+        self.assertEqual((first.setup['version'], second.setup['version']), (2, 1))
+        self.assertEqual(first.url, second.url)
+        self.assertIn('configured-host:7865', first.url)
+        self.assertEqual((len(result), actual), (5, 1))
+
+    def test_startup_connection_failure_preserves_tensor_and_streams_disk_context(self):
+        merserk = sys.modules[NODE.VTSMerserkTemporalEnhance.__module__]
+        z = self.z[:, :, :7]
+        expected = self.vae.decode(z).reshape(-1, 64, 96, 3)
+        for storage, selection in (('Tensor', 'Merserk — original frames'),
+                                   ('DiskImage', 'Merserk — interpolated frames')):
+            with self.subTest(storage=storage), tempfile.TemporaryDirectory() as directory:
+                captured = []
+                def encode(images):
+                    captured.append(images.clone())
+                    return torch.zeros(1, 24, NODE._steps_for_frames(len(images)), 4, 6)
+                with patch.object(merserk, 'connect', side_effect=OSError('offline')) as connect, \
+                     patch.object(merserk, '_windows_path', str), patch.object(self.vae, 'encode', side_effect=encode), \
+                     patch.object(NODE, 'save_images', side_effect=AssertionError('bulk disk save')):
+                    result, context, actual = self.node.decode(self.vae, {'samples': z}, tile_size_x=0,
+                        temporal_size=0, enable_merserk=True, merserk_direct_disk_write=True,
+                        merserk_server_url='http://configured-host:7865', merserk_enable_scaling=False,
+                        merserk_interpolation_multiplier=2, context_source=selection, context_length='5',
+                        return_type=storage, output_dir=directory, format='png', num_workers=0)
+                self.assertEqual(actual, 1)
+                self.assertEqual(context['frame_count'], 5)
+                self.assertEqual(len(result), 22)
+                self.assertTrue(torch.allclose(captured[0], expected[-5:], atol=1e-6))
+                self.assertTrue(all('configured-host:7865' in call.args[0] for call in connect.call_args_list))
+                if storage == 'DiskImage':
+                    self.assertEqual(len(list(Path(directory).glob('*.png'))), 22)
+                    self.assertFalse(list(Path(directory).glob('vts-direct-*')))
+                else:
+                    self.assertTrue(torch.equal(result, expected))
+
+    def test_server_startup_error_continues_with_unmodified_frames(self):
+        fixture_spec = importlib.util.spec_from_file_location('vts_startup_error_fixture',
+            Path(__file__).with_name('test_merserk_temporal.py'))
+        fixture = importlib.util.module_from_spec(fixture_spec)
+        fixture_spec.loader.exec_module(fixture)
+        class StartupSocket(fixture.Socket):
+            instances = []
+            def send(self, data):
+                if isinstance(data, str):
+                    import json
+                    value = json.loads(data)
+                    if 'version' in value:
+                        self.setup = value
+                        self.messages.put(json.dumps(dict(type='error', message='Neural renderer failed to start\ndetails')))
+                        return
+                return super().send(data)
+        merserk = sys.modules[NODE.VTSMerserkTemporalEnhance.__module__]
+        z = self.z[:, :, :2]
+        expected = self.vae.decode(z).reshape(-1, 64, 96, 3)
+        with patch.object(merserk, 'connect', StartupSocket):
+            result, _, actual = self.node.decode(self.vae, {'samples': z}, tile_size_x=0,
+                temporal_size=0, enable_merserk=True, merserk_enable_scaling=False, return_type='Tensor')
+        self.assertEqual(len(StartupSocket.instances), 1)
+        self.assertEqual(StartupSocket.instances[0].frames, [])
+        self.assertEqual(actual, 1)
+        self.assertTrue(torch.equal(result, expected))
+
+    def test_readiness_timeout_falls_back_before_upload(self):
+        fixture_spec = importlib.util.spec_from_file_location('vts_timeout_fixture',
+            Path(__file__).with_name('test_merserk_temporal.py'))
+        fixture = importlib.util.module_from_spec(fixture_spec)
+        fixture_spec.loader.exec_module(fixture)
+        fixture.Socket.instances = []
+        merserk = sys.modules[NODE.VTSMerserkTemporalEnhance.__module__]
+        z = self.z[:, :, :1]
+        expected = self.vae.decode(z).reshape(-1, 64, 96, 3)
+        with patch.object(merserk, 'connect', fixture.Socket), \
+             patch.object(NODE.VTSMerserkTemporalEnhance, '_ready', side_effect=TimeoutError('deadline')):
+            result, _, actual = self.node.decode(self.vae, {'samples': z}, tile_size_x=0,
+                temporal_size=0, enable_merserk=True, merserk_enable_scaling=False, return_type='Tensor')
+        self.assertEqual(fixture.Socket.instances[0].frames, [])
+        self.assertEqual(actual, 1)
+        self.assertTrue(torch.equal(result, expected))
+
+    def test_malformed_server_url_falls_back_but_post_upload_errors_propagate(self):
+        z = self.z[:, :, :1]
+        result, _, actual = self.node.decode(self.vae, {'samples': z}, tile_size_x=0, temporal_size=0,
+            enable_merserk=True, merserk_server_url='not a URL', merserk_enable_scaling=False,
+            return_type='Tensor')
+        self.assertEqual((len(result), actual), (1, 1))
+        with patch.object(NODE.VTSMerserkTemporalEnhance, 'enhance', side_effect=RuntimeError('post-upload protocol error')):
+            with self.assertRaisesRegex(RuntimeError, 'post-upload'):
+                self.node.decode(self.vae, {'samples': z}, tile_size_x=0, temporal_size=0,
+                    enable_merserk=True, return_type='Tensor')
 
     def test_streamed_passthrough_retains_float_context_and_literal_output_path(self):
         merserk=sys.modules[NODE.VTSMerserkTemporalEnhance.__module__]
