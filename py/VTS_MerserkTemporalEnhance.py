@@ -236,7 +236,8 @@ class VTSMerserkTemporalEnhance(ScaleToMinDimensions):
                 format="png", quality=95, compression_level=1, prefix="frame",
                 start_sequence=0, num_workers=1, webp_lossless=True,
                 _frame_observer=None, _enhanced_output=False, _direct_disk_write=False,
-                _direct_tail_indices=None, gpu_stabilization=False, frame_limit=10):
+                _direct_tail_indices=None, gpu_stabilization=False, frame_limit=10,
+                gpu_interpolation_motion=False):
         if isinstance(frame_limit, bool) or not isinstance(frame_limit, int) or frame_limit < 0:
             raise ValueError("Merserk frame limit must be a non-negative integer.")
         input_storage = return_type == "Input"
@@ -441,6 +442,8 @@ class VTSMerserkTemporalEnhance(ScaleToMinDimensions):
                     setup['gpu_stabilization'] = True
                 if interpolate:
                     setup.update(enable_frame_interpolation=True, interpolation_multiplier=multiplier)
+                    if gpu_interpolation_motion:
+                        setup['gpu_interpolation_motion'] = True
                 # Version 3 always carries the v2 interpolation controls.
                 with _sequence_connection(url, setup, direct, saved_directory, timeout_seconds) as (socket, direct_active), \
                      ThreadPoolExecutor(max_workers=1, thread_name_prefix='vts-temporal-upload') as loader:
@@ -472,7 +475,24 @@ class VTSMerserkTemporalEnhance(ScaleToMinDimensions):
                             LOG.info('Merserk stabilization backend: %s%s', backend,
                                      f' (fallback: {reason})' if reason else '')
                             last_stabilization = state
+                    last_motion = None
+                    def log_motion(message):
+                        nonlocal last_motion
+                        if not (gpu_interpolation_motion and interpolate):
+                            return
+                        backend = message.get('interpolation_motion_backend')
+                        if not isinstance(backend, str) or not backend:
+                            return
+                        reason = message.get('interpolation_motion_fallback_reason')
+                        state = (backend, reason)
+                        if state != last_motion:
+                            # OpenCV may silently execute individual operations on CPU.
+                            LOG.info('Merserk interpolation motion configured backend: %s%s%s', backend,
+                                     f' (fallback: {reason})' if reason else '',
+                                     '; OpenCV may fall back internally' if backend == 'opencv_opencl' else '')
+                            last_motion = state
                     log_stabilization(ready)
+                    log_motion(ready)
                     # Zero delegates backpressure to server queues and the websocket.
                     credits = threading.Semaphore(frame_limit) if frame_limit else None
                     stopped = threading.Event()
@@ -506,6 +526,7 @@ class VTSMerserkTemporalEnhance(ScaleToMinDimensions):
                                 frame_done = self._message(socket, time.monotonic() + timeout_seconds)
                                 written = 1 if source_index == 0 else 1 + source_index * multiplier
                                 log_stabilization(frame_done)
+                                log_motion(frame_done)
                                 if any(frame_done.get(k) != v for k, v in dict(type='frame_done', index=source_index, written=written).items()):
                                     raise ValueError('Merserk returned an invalid direct frame count or order.')
                                 delta = written - index
@@ -523,6 +544,7 @@ class VTSMerserkTemporalEnhance(ScaleToMinDimensions):
                                         raise sending.exception()
                                     header = self._message(socket, deadline)
                                     log_stabilization(header)
+                                    log_motion(header)
                                     if header.get('type') != 'enhanced' or header.get('index') != index:
                                         raise ValueError("Merserk returned frames out of order.")
                                     size = header.get('bytes')
@@ -543,12 +565,14 @@ class VTSMerserkTemporalEnhance(ScaleToMinDimensions):
                                 if interpolate:
                                     frame_done = self._message(socket, time.monotonic() + timeout_seconds)
                                     log_stabilization(frame_done)
+                                    log_motion(frame_done)
                                     if any(frame_done.get(k) != v for k, v in dict(type='frame_done', index=source_index).items()):
                                         raise ValueError("Merserk returned an invalid interpolation interval.")
                                 if credits is not None: credits.release()
                         sending.result()
                         done = self._message(socket,time.monotonic()+timeout_seconds)
                         log_stabilization(done)
+                        log_motion(done)
                         if done.get('type') != 'done' or done.get('stats',{}).get('frames') != count:
                             raise ValueError("Merserk did not complete the full sequence.")
                         if (interpolate or direct_active) and done.get('stats', {}).get('output_frames') != output_count:

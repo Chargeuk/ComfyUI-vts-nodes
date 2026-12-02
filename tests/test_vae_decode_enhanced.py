@@ -64,7 +64,8 @@ class EnhancedTests(unittest.TestCase):
             self.assertIn(name, optional)
         self.assertEqual(optional['merserk_direct_disk_write'][1]['default'], False)
         self.assertEqual(optional['merserk_gpu_stabilization'][1]['default'], False)
-        self.assertEqual(list(optional)[-2:], ['merserk_gpu_stabilization', 'merserk_frame_limit'])
+        self.assertEqual(optional['merserk_gpu_interpolation_motion'][1]['default'], False)
+        self.assertEqual(list(optional)[-3:], ['merserk_gpu_stabilization', 'merserk_frame_limit', 'merserk_gpu_interpolation_motion'])
         self.assertEqual(optional['merserk_frame_limit'][1]['default'], 10)
         self.assertEqual(optional['merserk_frame_limit'][1]['min'], 0)
         self.assertNotIn('max', optional['merserk_frame_limit'][1])
@@ -178,9 +179,10 @@ class EnhancedTests(unittest.TestCase):
     def test_gpu_stabilization_is_forwarded_to_merserk(self):
         with patch.object(NODE.VTSMerserkTemporalEnhance, 'enhance', side_effect=lambda images, **kw: (images,)) as enhance:
             self.node.decode(self.vae, {'samples': self.z}, tile_size_x=0, tile_size_y=0,
-                             temporal_size=0, enable_merserk=True, merserk_gpu_stabilization=True, merserk_frame_limit=2,
+                             temporal_size=0, enable_merserk=True, merserk_gpu_stabilization=True, merserk_frame_limit=2, merserk_gpu_interpolation_motion=True,
                              return_type='Tensor')
         self.assertTrue(enhance.call_args.kwargs['gpu_stabilization'])
+        self.assertTrue(enhance.call_args.kwargs['gpu_interpolation_motion'])
         self.assertEqual(enhance.call_args.kwargs['frame_limit'], 2)
 
     def test_merserk_multiplier_scaling_only_enlarges_in_enhanced(self):
@@ -358,13 +360,15 @@ class EnhancedTests(unittest.TestCase):
             result, context, actual = self.node.decode(self.vae, {'samples': z}, tile_size_x=0,
                 temporal_size=0, enable_merserk=True, merserk_direct_disk_write=True,
                 merserk_server_url='http://configured-host:7865', merserk_enable_scaling=False,
-                merserk_interpolation_multiplier=2, context_source='Merserk — interpolated frames',
+                merserk_interpolation_multiplier=2, merserk_gpu_interpolation_motion=True, context_source='Merserk — interpolated frames',
                 context_length='5', return_type='DiskImage', output_dir=directory, format='png', num_workers=0)
             self.assertEqual(len(StartupSocket.instances), 2)
             first, second = StartupSocket.instances
             self.assertEqual(first.frames, [])
             self.assertTrue(first.setup['enable_frame_interpolation'])
+            self.assertIs(first.setup['gpu_interpolation_motion'], True)
             self.assertFalse(second.setup['enable_frame_interpolation'])
+            self.assertNotIn('gpu_interpolation_motion', second.setup)
             self.assertTrue(second.setup['enable_neural_rendering'])
             self.assertEqual(second.setup['direct_output']['tail_indices'], [17, 18, 19, 20, 21])
             self.assertEqual((len(result), actual, context['frame_count']), (22, 1, 5))

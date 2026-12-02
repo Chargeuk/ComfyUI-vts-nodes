@@ -243,6 +243,23 @@ class TemporalNodeTests(unittest.TestCase):
         self.assertTrue(any('native_gpu_residual' in line for line in logs.output))
         self.assertTrue(any('host_final_composed_residual' in line and 'GPU unavailable' in line for line in logs.output))
 
+    def test_interpolation_motion_opt_in_and_fallback(self):
+        self.run_node(enable_frame_interpolation=True)
+        self.assertNotIn('gpu_interpolation_motion', Socket.instances[-1].setup)
+        Socket.ready_fields = {'interpolation_motion_backend': 'opencv_opencl'}
+        Socket.result_fields = {'interpolation_motion_backend': 'opencv_cpu',
+                                'interpolation_motion_fallback_reason': 'OpenCL unavailable'}
+        with self.assertLogs(module.LOG, level='INFO') as logs:
+            self.run_node(enable_frame_interpolation=True, gpu_interpolation_motion=True)
+        self.assertIs(Socket.instances[-1].setup['gpu_interpolation_motion'], True)
+        self.assertTrue(any('opencv_opencl' in line and 'fall back internally' in line for line in logs.output))
+        self.assertTrue(any('opencv_cpu' in line and 'OpenCL unavailable' in line for line in logs.output))
+        self.run_node(gpu_interpolation_motion=True)
+        self.assertNotIn('gpu_interpolation_motion', Socket.instances[-1].setup)
+        self.images = self.images[:1]
+        self.run_node(enable_frame_interpolation=True, gpu_interpolation_motion=True)
+        self.assertNotIn('gpu_interpolation_motion', Socket.instances[-1].setup)
+
     def test_gpu_stabilization_does_not_change_non_neural_requests(self):
         self.run_node(gpu_stabilization=True, enable_neural_rendering=False, enable_frame_interpolation=True)
         self.assertNotIn('gpu_stabilization', Socket.instances[-1].setup)

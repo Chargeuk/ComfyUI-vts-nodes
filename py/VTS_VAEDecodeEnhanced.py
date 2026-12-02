@@ -209,6 +209,7 @@ class VTS_VAEDecodeEnhanced(VTS_VAEDecodeTiled):
         options.setdefault('server_url', 'http://127.0.0.1:7865')
         direct_disk_write = kwargs.pop('merserk_direct_disk_write', False)
         options['gpu_stabilization'] = kwargs.pop('merserk_gpu_stabilization', False)
+        options['gpu_interpolation_motion'] = kwargs.pop('merserk_gpu_interpolation_motion', False)
         options['frame_limit'] = kwargs.pop('merserk_frame_limit', 10)
         multiplier = int(options.pop('interpolation_multiplier', 1))
         if multiplier not in (1, 2, 3, 4, 8):
@@ -438,6 +439,8 @@ def _inputs_with_gpu_stabilization(cls):
         'default': False, 'tooltip': 'Experimental: use GPU temporal stabilization when supported. Merserk falls back to CPU stabilization if unavailable.'})
     inputs['optional']['merserk_frame_limit'] = ('INT', {
         'default': 10, 'min': 0, 'tooltip': 'Maximum source frames in flight. 0 uses server and connection backpressure without a client frame limit.'})
+    inputs['optional']['merserk_gpu_interpolation_motion'] = ('BOOLEAN', {
+        'default': False, 'tooltip': 'Experimental: request OpenCV OpenCL for interpolation motion estimation. OpenCV may fall back to CPU internally; this is separate from GPU stabilization.'})
     return inputs
 VTS_VAEDecodeEnhanced.INPUT_TYPES = _inputs_with_gpu_stabilization
 
