@@ -20,7 +20,6 @@ import numpy as np
 import torch
 from PIL import Image
 from tqdm.auto import tqdm
-from websockets.sync.client import connect
 from websockets.exceptions import ConnectionClosed, InvalidHandshake, InvalidURI
 
 import folder_paths
@@ -31,6 +30,7 @@ import_dir = os.path.join(os.path.dirname(__file__), "vtsUtils")
 if import_dir not in sys.path:
     sys.path.append(import_dir)
 from vtsUtils import DiskImage, vtsImageTypes
+from vts_websocket import connect, WebSocketSendTimeout
 from vts_image_sizing import ScaleToMinDimensions
 
 CHUNK_BYTES = 256 * 1024
@@ -67,7 +67,7 @@ def _windows_path(path):
 
 @contextmanager
 def _sequence_connection(url, setup, direct, stage, timeout):
-    options = dict(open_timeout=min(30, timeout), close_timeout=2,
+    options = dict(send_timeout=timeout, open_timeout=min(30, timeout), close_timeout=2,
                    max_size=CHUNK_BYTES + 1024, max_queue=2, compression=None, proxy=None)
     if direct:
         confirmed = False
@@ -179,6 +179,8 @@ class VTSMerserkTemporalEnhance(ScaleToMinDimensions):
                 raise TimeoutError("Merserk temporal enhancement timed out.")
             try:
                 return socket.recv(timeout=min(.25, remaining))
+            except WebSocketSendTimeout:
+                raise
             except TimeoutError:
                 continue
 
