@@ -33,13 +33,16 @@ app.registerExtension({
             // Trailing controls do not belong to the older direct-output migration.
             const limit = index("merserk_frame_limit");
             const motion = index("merserk_gpu_interpolation_motion");
-            const beforeMotion = motion === widgets.length - 1 ? motion : widgets.length;
+            const downscaling = index("merserk_downscaling");
+            const suffixLength = downscaling === widgets.length - 1 ? downscaling : widgets.length;
+            const beforeMotion = motion === suffixLength - 1 ? motion : suffixLength;
             const suffixEnd = limit === beforeMotion - 1 ? limit : beforeMotion;
             const oldWidgetCount = stabilization === suffixEnd - 1 ? stabilization : suffixEnd;
             if (direct < 0 || server !== direct + 1 || factor !== direct + 2 || sizing < factor
                     || policy <= sizing || device !== policy + 1 || device !== oldWidgetCount - 1
                     || (values.length !== oldWidgetCount - 1 && values.length !== oldWidgetCount
-                        && values.length !== suffixEnd && values.length !== beforeMotion && values.length !== widgets.length)) return result;
+                        && values.length !== suffixEnd && values.length !== beforeMotion && values.length !== suffixLength
+                        && values.length !== widgets.length)) return result;
             const linked = name => (info.inputs ?? []).some(input =>
                 (input.name === name || input.widget?.name === name) && input.link != null);
             if (typeof values[direct] === "boolean"

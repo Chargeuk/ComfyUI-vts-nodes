@@ -186,7 +186,7 @@ class VTS_VAEDecodeEnhanced(VTS_VAEDecodeTiled):
         factor_type, factor_options = controls['upscaling_factor']
         factor_options = dict(factor_options)
         factor_options['tooltip'] = ('Used only when scaling is enabled and sizing mode is Multiplier. '
-                                     'Values above 1 enlarge frames; 1 or below keeps the original size in this node.')
+                                     'Values above 1 enlarge frames. Values below 1 downscale only with Downscale After Merserk; 1 keeps the original size.')
         controls['upscaling_factor'] = (factor_type, factor_options)
         controls.pop('enable_frame_interpolation', None)
         controls.pop('enable_scaling', None)
@@ -242,6 +242,10 @@ class VTS_VAEDecodeEnhanced(VTS_VAEDecodeTiled):
         if not options['enable_neural_rendering']:
             options['nr_style'] = 'Default'
         direct_disk_write = kwargs.pop('merserk_direct_disk_write', False)
+        downscaling = kwargs.pop('merserk_downscaling', 'Downscale Before Send')
+        if downscaling not in ('Downscale Before Send', 'Downscale After Merserk'):
+            raise ValueError('Unknown Merserk downscaling mode.')
+        options['_downscale_after_merserk'] = downscaling == 'Downscale After Merserk'
         options['gpu_stabilization'] = kwargs.pop('merserk_gpu_stabilization', False)
         options['gpu_interpolation_motion'] = kwargs.pop('merserk_gpu_interpolation_motion', False)
         options['frame_limit'] = kwargs.pop('merserk_frame_limit', 10)
@@ -334,9 +338,10 @@ class VTS_VAEDecodeEnhanced(VTS_VAEDecodeTiled):
         tail_frames = []
         try:
             if enable_merserk:
-                # Enhanced uses Multiplier only for enlargement; other Merserk stages remain independent.
+                # Before Send retains the historical multiplier bypass; After Merserk can shrink.
                 if (options.get('enable_scaling', True) and options.get('sizing_mode', 'Scale to Min') == 'Multiplier'
-                        and float(options.get('upscaling_factor', 1.0)) <= 1.0):
+                        and (float(options.get('upscaling_factor', 1.0)) == 1.0 or
+                             (not options['_downscale_after_merserk'] and float(options.get('upscaling_factor', 1.0)) < 1.0))):
                     options['enable_scaling'] = False
                 original_count = len(images)
                 model_management.throw_exception_if_processing_interrupted()
@@ -476,6 +481,9 @@ def _inputs_with_gpu_stabilization(cls):
     inputs['optional']['merserk_gpu_interpolation_motion'] = ('BOOLEAN', {
         'default': False, 'tooltip': 'Experimental: request OpenCV OpenCL for interpolation motion estimation. OpenCV may fall back to CPU internally; this is separate from GPU stabilization.'})
     inputs['optional']['settings'] = ('VTS_VAE_DECODE_ENHANCED_SETTINGS',)
+    inputs['optional']['merserk_downscaling'] = (['Downscale Before Send', 'Downscale After Merserk'], {
+        'default': 'Downscale Before Send', 'display_name': 'Downscaling',
+        'tooltip': 'Before Send keeps the existing resize and crop behavior. After Merserk sends the full frame and applies resize and crop after processing when either target axis shrinks, including mixed shrink and enlargement.'})
     return inputs
 VTS_VAEDecodeEnhanced.INPUT_TYPES = _inputs_with_gpu_stabilization
 
@@ -494,7 +502,7 @@ SHARED_SETTINGS = (
     'merserk_timeout_seconds', 'merserk_sizing_mode', 'merserk_smallMaxSize', 'merserk_largeMaxSize',
     'merserk_divisible_by', 'merserk_crop', 'merserk_scale_type', 'merserk_vsr_quality',
     'merserk_interpolation_multiplier', 'merserk_gpu_stabilization',
-    'merserk_frame_limit', 'merserk_gpu_interpolation_motion',
+    'merserk_frame_limit', 'merserk_gpu_interpolation_motion', 'merserk_downscaling',
 )
 
 
@@ -510,9 +518,11 @@ def _effective_settings(local, linked=None):
                 for key, spec in specs.items()}
     defaults.update({key: local[key] for key in SHARED_SETTINGS if key in local})
     if linked is not None:
-        if not isinstance(linked, dict) or set(linked) != set(SHARED_SETTINGS):
+        if not isinstance(linked, dict) or set(linked) not in (set(SHARED_SETTINGS), set(SHARED_SETTINGS) - {'merserk_downscaling'}):
             raise ValueError('Invalid VAE Decode VTS (Enhanced) settings bundle.')
         defaults.update(linked)
+        if 'merserk_downscaling' not in linked:
+            defaults['merserk_downscaling'] = 'Downscale Before Send'
     return defaults
 
 

@@ -27,9 +27,9 @@ vm.runInNewContext(source, {app: {registerExtension(value) { extension = value; 
         ["merserk_vsr_quality","Ultra"], ["merserk_interpolation_multiplier",2], ["merserk_webp_lossless",true],
         ["merserk_num_workers",1], ["context_return_type","DiskLatent"], ["context_output_dir","./saved/context"],
         ["context_prefix","context"], ["context_start_sequence",12], ["context_compression_level",7],
-        ["latent_device_policy","Original"], ["latent_device","cpu"], ["merserk_gpu_stabilization",false], ["merserk_frame_limit",10], ["merserk_gpu_interpolation_motion",false],
+        ["latent_device_policy","Original"], ["latent_device","cpu"], ["merserk_gpu_stabilization",false], ["merserk_frame_limit",10], ["merserk_gpu_interpolation_motion",false], ["merserk_downscaling","Downscale Before Send"],
     ];
-    assert.equal(entries.length, 59);
+    assert.equal(entries.length, 60);
     assert.equal(entries[21][0], "merserk_direct_disk_write");
     assert.equal(entries[39][0], "merserk_sizing_mode");
     assert.equal(entries[54][0], "latent_device_policy");
@@ -43,7 +43,7 @@ vm.runInNewContext(source, {app: {registerExtension(value) { extension = value; 
     Node.prototype.onSerialize = function () { serialized++; };
     await extension.beforeRegisterNodeDef(Node, {name:"VTS VAE Decode Enhanced"});
     const current = entries.map(([, value]) => value);
-    const legacy = current.filter((_, i) => i !== 21 && i !== 56 && i !== 57 && i !== 58);
+    const legacy = current.filter((_, i) => i !== 21 && i !== 56 && i !== 57 && i !== 58 && i !== 59);
     function load(values, inputs = [], properties = {}) {
         const node = new Node();
         node.inputs = inputs;
@@ -81,12 +81,15 @@ vm.runInNewContext(source, {app: {registerExtension(value) { extension = value; 
     assert.deepEqual(valuesOf(load(current.slice(0, -1))), current);
     assert.deepEqual(valuesOf(load(current.slice(0, -2))), current);
     assert.deepEqual(valuesOf(load(current.slice(0, -3))), current);
+    const selected = [...current]; selected[59] = "Downscale After Merserk";
+    assert.deepEqual(valuesOf(load(selected)), selected);
+    assert.deepEqual(valuesOf(load(current.slice(0, -1), [], {vts_enhanced_direct_schema: 1})), current);
     // Correct and ambiguous layouts are never shifted or falsely marked.
     const aligned = [...current]; aligned[21] = true; aligned[54] = "CPU";
     assert.deepEqual(valuesOf(load(aligned)), aligned);
     const ambiguous = [...legacy, "unexpected padding"];
     const untouched = load(ambiguous);
-    assert.deepEqual(valuesOf(untouched), [...ambiguous, false, 10, false]);
+    assert.deepEqual(valuesOf(untouched), [...ambiguous, false, 10, false, "Downscale Before Send"]);
     const saved = {}; untouched.onSerialize(saved);
     assert.equal(saved.properties?.vts_enhanced_direct_schema, undefined);
     function Standalone() {}

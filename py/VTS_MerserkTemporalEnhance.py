@@ -239,7 +239,7 @@ class VTSMerserkTemporalEnhance(ScaleToMinDimensions):
                 start_sequence=0, num_workers=1, webp_lossless=True,
                 _frame_observer=None, _enhanced_output=False, _direct_disk_write=False,
                 _direct_tail_indices=None, gpu_stabilization=False, frame_limit=10,
-                gpu_interpolation_motion=False):
+                gpu_interpolation_motion=False, _downscale_after_merserk=False):
         if isinstance(frame_limit, bool) or not isinstance(frame_limit, int) or frame_limit < 0:
             raise ValueError("Merserk frame limit must be a non-negative integer.")
         input_storage = return_type == "Input"
@@ -286,16 +286,17 @@ class VTSMerserkTemporalEnhance(ScaleToMinDimensions):
                 raise ValueError("Sizing produced a zero dimension. Increase the side sizes or reduce divisible_by.")
             if crop not in {"disabled", "center"}:
                 raise ValueError("Crop must be disabled or center.")
+        late_downscale = _downscale_after_merserk and enable_scaling and (tw < width or th < height)
         passthrough = not enable_neural_rendering and not interpolate and (tw, th) == (width, height)
         if passthrough:
             if (return_type == "Tensor" and isinstance(images, torch.Tensor)) or (return_type == "DiskImage" and isinstance(images, DiskImage) and images.format == format and input_storage):
                 return (images,)
         first = images[0]
-        sample = self._center_crop_for_aspect(first.unsqueeze(0), tw, th)[0] if enable_scaling and crop == "center" else first
+        sample = self._center_crop_for_aspect(first.unsqueeze(0), tw, th)[0] if enable_scaling and crop == "center" and not late_downscale else first
         ch, cw = sample.shape[:2]
-        upload_size = (min(cw, tw), min(ch, th))
+        upload_size = (width, height) if late_downscale else (min(cw, tw), min(ch, th))
         del sample
-        remote = enable_neural_rendering or interpolate or upload_size != (tw, th)
+        remote = late_downscale or enable_neural_rendering or interpolate or upload_size != (tw, th)
         parameters = dict(nr_passes=nr_passes, nr_style=nr_style, nr_intensity=nr_intensity,
             local_tone_strength=local_tone_strength, local_structure_strength=local_structure_strength,
             skin_structure_strength=skin_structure_strength, automatic_mask=automatic_mask,
@@ -305,7 +306,7 @@ class VTSMerserkTemporalEnhance(ScaleToMinDimensions):
         if remote:
             if max(*upload_size, tw, th) > 16384 or max(upload_size[0] * upload_size[1], tw * th) > 100_000_000:
                 raise ValueError("Requested frames exceed the server's size limit.")
-            if enable_neural_rendering and (min(tw, th) < 64 or max(tw, th) > 7680 or min(tw, th) > 4320):
+            if enable_neural_rendering and not late_downscale and (min(tw, th) < 64 or max(tw, th) > 7680 or min(tw, th) > 4320):
                 raise ValueError("Neural output must be at least 64 per side and fit within 7680 by 4320 (either orientation).")
         saved_directory = None
         direct = None
@@ -360,7 +361,7 @@ class VTSMerserkTemporalEnhance(ScaleToMinDimensions):
                 frame = (first if index == 0 else images[index]).detach().cpu()
                 if tuple(frame.shape) != original_shape:
                     raise ValueError("All frames must have identical dimensions and channels.")
-                if enable_scaling and crop == "center":
+                if enable_scaling and crop == "center" and not late_downscale:
                     frame = self._center_crop_for_aspect(frame.unsqueeze(0), tw, th)[0]
                 pixels = frame.float().clamp(0, 1).mul(255)
                 if not (_enhanced_output and passthrough):
@@ -440,6 +441,8 @@ class VTSMerserkTemporalEnhance(ScaleToMinDimensions):
                     target_height=th, channels=channels, frame_count=count, enable_neural_rendering=enable_neural_rendering,
                     vsr_quality={'Low':1,'Medium':2,'High':3,'Ultra':4}[vsr_quality],
                     parameters=parameters, timeout_seconds=timeout_seconds, frame_limit=frame_limit)
+                if late_downscale:
+                    setup.update(downscale_after_merserk=True, downscale_crop=crop)
                 if gpu_stabilization and enable_neural_rendering:
                     setup['gpu_stabilization'] = True
                 if interpolate:
@@ -458,6 +461,8 @@ class VTSMerserkTemporalEnhance(ScaleToMinDimensions):
                         raise MerserkStartupError('Merserk did not become ready before upload.') from exc
                     expected = dict(type='ready',version=3 if direct_active else setup['version'],output_count=output_count,
                                     width=tw,height=th,channels=channels,chunk_bytes=CHUNK_BYTES)
+                    if late_downscale and ready.get('downscale_after_merserk') is not True:
+                        raise ValueError('Merserk server does not support downscaling after processing; update the server.')
                     if any(ready.get(k) != v for k,v in expected.items()) or (direct_active and ready.get('direct_output') is not True):
                         raise ValueError("Merserk does not support the expected temporal enhancement protocol.")
                     # Never start uploading unless the server confirms the requested bound.
@@ -733,6 +738,12 @@ class VTSMerserkTemporalEnhance(ScaleToMinDimensions):
                 output.shape, output.dtype, output.ndim = (output_count,th,tw,3 if format == "jpg" else channels),torch.float32,4
             success = True
             return (output,)
+        except MerserkInterpolationUnavailable:
+            raise
+        except MerserkStartupError as exc:
+            if late_downscale:
+                raise RuntimeError('Merserk could not perform the requested final downscale: ' + str(exc)) from exc
+            raise
         finally:
             if console_progress is not None:
                 console_progress.close()

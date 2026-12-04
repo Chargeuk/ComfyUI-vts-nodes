@@ -189,6 +189,70 @@ class TemporalNodeTests(unittest.TestCase):
             with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, 'non-negative'):
                 self.run_node(frame_limit=invalid)
 
+    def test_late_downscale_full_upload_and_acknowledgement(self):
+        for interpolation in (False, True):
+            with self.subTest(interpolation=interpolation):
+                Socket.ready_fields = {'downscale_after_merserk': True}
+                observed = []
+                result = self.run_node(enable_scaling=True, sizing_mode='Multiplier', upscaling_factor=.5,
+                    crop='center', enable_neural_rendering=False, _downscale_after_merserk=True,
+                    enable_frame_interpolation=interpolation, _frame_observer=lambda i, frame: observed.append(frame.size))
+                socket = Socket.instances[-1]
+                self.assertEqual(socket.setup['version'], 2 if interpolation else 1)
+                self.assertEqual((socket.setup['width'], socket.setup['height']), (128, 96))
+                self.assertEqual((socket.setup['target_width'], socket.setup['target_height']), (64, 48))
+                self.assertTrue(socket.setup['downscale_after_merserk'])
+                self.assertEqual(socket.setup['downscale_crop'], 'center')
+                self.assertTrue(all(frame.size == (128, 96) for frame in socket.frames))
+                self.assertEqual(tuple(result.shape[1:3]), (48, 64))
+                self.assertTrue(all(size == (64, 48) for size in observed))
+        Socket.ready_fields = {}
+        with self.assertRaisesRegex(ValueError, 'does not support downscaling'):
+            self.run_node(enable_scaling=True, sizing_mode='Multiplier', upscaling_factor=.5,
+                          enable_neural_rendering=False, _downscale_after_merserk=True)
+        self.assertEqual(Socket.instances[-1].frames, [])
+
+    def test_old_server_rejects_late_settings_without_fallback(self):
+        class OldServer(Socket):
+            def send(self, data):
+                if isinstance(data, str):
+                    value = json.loads(data)
+                    if value.get('version') in (1, 2):
+                        self.setup = value
+                        self.messages.put(json.dumps(dict(type='error', message='Unknown sequence settings')))
+                        return
+                super().send(data)
+        with patch.object(module, 'connect', OldServer):
+            with self.assertRaisesRegex(RuntimeError, 'requested final downscale:.*Unknown sequence settings'):
+                self.run_node(enable_scaling=True, sizing_mode='Multiplier', upscaling_factor=.5,
+                              enable_neural_rendering=True, _downscale_after_merserk=True)
+            self.assertEqual(OldServer.instances[-1].frames, [])
+            with self.assertRaises(module.MerserkStartupError):
+                self.run_node(enable_scaling=True, sizing_mode='Multiplier', upscaling_factor=1,
+                              enable_neural_rendering=True)
+
+    def test_mixed_axis_upload_before_and_after_merserk(self):
+        for late in (False, True):
+            with self.subTest(late=late):
+                Socket.ready_fields = {'downscale_after_merserk': True} if late else {}
+                result = self.run_node(enable_scaling=True, sizing_mode='Scale to Min',
+                    smallMaxSize=72, largeMaxSize=160, scale_type='large', crop='disabled',
+                    enable_neural_rendering=False, _downscale_after_merserk=late)
+                socket = Socket.instances[-1]
+                self.assertEqual((socket.setup['target_width'], socket.setup['target_height']), (160, 72))
+                self.assertEqual(socket.frames[0].size, (128, 96) if late else (128, 72))
+                self.assertEqual(socket.setup.get('downscale_after_merserk'), True if late else None)
+                self.assertEqual(socket.setup.get('downscale_crop'), 'disabled' if late else None)
+                self.assertEqual(tuple(result.shape[1:3]), (72, 160))
+
+    def test_late_selection_preserves_nonshrinking_behaviour(self):
+        self.run_node(enable_scaling=True, sizing_mode='Multiplier', upscaling_factor=2,
+                      crop='center', _downscale_after_merserk=True)
+        self.assertNotIn('downscale_after_merserk', Socket.instances[-1].setup)
+        self.run_node(enable_scaling=True, sizing_mode='Multiplier', upscaling_factor=1,
+                      enable_neural_rendering=False, _downscale_after_merserk=True)
+        self.assertEqual(len(Socket.instances), 1)
+
     def test_local_bypass_does_not_connect(self):
         self.run_node(enable_scaling=False, enable_neural_rendering=False, frame_limit=0)
         self.assertEqual(Socket.instances, [])

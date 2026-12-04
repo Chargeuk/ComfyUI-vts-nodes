@@ -65,7 +65,8 @@ class EnhancedTests(unittest.TestCase):
         self.assertEqual(optional['merserk_direct_disk_write'][1]['default'], False)
         self.assertEqual(optional['merserk_gpu_stabilization'][1]['default'], False)
         self.assertEqual(optional['merserk_gpu_interpolation_motion'][1]['default'], False)
-        self.assertEqual(list(optional)[-4:], ['merserk_gpu_stabilization', 'merserk_frame_limit', 'merserk_gpu_interpolation_motion', 'settings'])
+        self.assertEqual(list(optional)[-5:], ['merserk_gpu_stabilization', 'merserk_frame_limit', 'merserk_gpu_interpolation_motion', 'settings', 'merserk_downscaling'])
+        self.assertEqual(optional['merserk_downscaling'][0], ['Downscale Before Send', 'Downscale After Merserk'])
         self.assertEqual(optional['merserk_frame_limit'][1]['default'], 10)
         self.assertEqual(optional['merserk_frame_limit'][1]['min'], 0)
         self.assertNotIn('max', optional['merserk_frame_limit'][1])
@@ -81,6 +82,14 @@ class EnhancedTests(unittest.TestCase):
             settings_node = NODE.VTS_VAEDecodeEnhancedSettings()
             specs = settings_node.INPUT_TYPES()['required']
             self.assertEqual(set(specs), set(NODE.SHARED_SETTINGS))
+            self.assertEqual(list(specs)[-1], 'merserk_downscaling')
+            self.assertEqual(specs['merserk_downscaling'][1]['default'], 'Downscale Before Send')
+            old_bundle = settings_node.build()[0]
+            del old_bundle['merserk_downscaling']
+            self.assertEqual(NODE._effective_settings({}, old_bundle)['merserk_downscaling'], 'Downscale Before Send')
+            del old_bundle['tile_size_x']
+            with self.assertRaises(ValueError):
+                NODE._effective_settings({}, old_bundle)
             self.assertEqual(decoder['optional']['settings'][0], settings_node.RETURN_TYPES[0])
             self.assertEqual(self.node.RETURN_TYPES[-1], settings_node.RETURN_TYPES[0])
             self.assertIs(NODE.NODE_CLASS_MAPPINGS['VTS VAE Decode Enhanced Settings'], type(settings_node))
@@ -123,6 +132,21 @@ class EnhancedTests(unittest.TestCase):
         self.assertFalse(seen[-1]['enable_neural_rendering'])
         self.assertEqual(fallback[3]['merserk_nr_style'], 'None')
         self.assertEqual(fallback[3]['merserk_sizing_mode'], 'Scale to Min')
+
+    def test_multiplier_downscale_selection_and_startup_failure(self):
+        seen = []
+        def enhance(images, **options):
+            seen.append(options)
+            return (images,)
+        common = dict(tile_size_x=0, temporal_size=0, enable_merserk=True,
+                      merserk_sizing_mode='Multiplier', merserk_upscaling_factor=.5, return_type='Tensor')
+        with patch.object(NODE.VTSMerserkTemporalEnhance, 'enhance', side_effect=enhance):
+            self.node.decode(self.vae, {'samples': self.z[:, :, :1]}, **common)
+            self.node.decode(self.vae, {'samples': self.z[:, :, :1]},
+                             merserk_downscaling='Downscale After Merserk', **common)
+        self.assertFalse(seen[0]['enable_scaling'])
+        self.assertTrue(seen[1]['enable_scaling'])
+        self.assertTrue(seen[1]['_downscale_after_merserk'])
 
     def test_shared_settings_apply_before_latent_materialization(self):
         bundle, = NODE.VTS_VAEDecodeEnhancedSettings().build(
@@ -318,7 +342,7 @@ class EnhancedTests(unittest.TestCase):
         with patch.object(NODE.folder_paths, 'get_filename_list', return_value=[]):
             enhanced = self.node.INPUT_TYPES()['optional']['merserk_upscaling_factor'][1]
         standalone = NODE.VTSMerserkTemporalEnhance.INPUT_TYPES()['required']['upscaling_factor'][1]
-        self.assertIn('1 or below keeps the original size', enhanced['tooltip'])
+        self.assertIn('Values below 1 downscale only with Downscale After Merserk', enhanced['tooltip'])
         self.assertIn('0.5 halves each side', standalone['tooltip'])
         for key in ('default', 'min', 'max', 'step'):
             self.assertEqual(enhanced[key], standalone[key])
