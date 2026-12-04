@@ -59,7 +59,8 @@ def _sample(model, latent, sampler, sigmas, seed, cfg, positive, negative, set_s
     return out
 
 
-@disk_latent_node(inputs=('latent_image',), outputs=(0,), prefix='Split_Sampler_VTS')
+@disk_latent_node(inputs=('latent_image',), outputs=(0,), prefix='Split_Sampler_VTS',
+                  separate_output=(1, 0, 'Split_Sampler_VTS_Upscaled'))
 class VTSMiniMaxH3SplitSampler:
     @classmethod
     def INPUT_TYPES(cls):
@@ -74,7 +75,7 @@ class VTSMiniMaxH3SplitSampler:
                 'split_step': ('INT', {'default': 4, 'min': 1, 'max': 10000, 'tooltip': 'Number of denoising steps using stage 1 LoRAs; remaining steps use stage 2 LoRAs.'}),
                 'seed': ('INT', {'default': 0, 'min': 0, 'max': 0xffffffffffffffff, 'control_after_generate': True, 'tooltip': 'Noise seed for the complete main run.'}),
                 'cfg': ('FLOAT', {'default': 1.0, 'min': 0.0, 'max': 100.0, 'step': 0.1, 'tooltip': 'Classifier-free guidance scale for the main run.'}),
-                'upscale_and_refine': ('BOOLEAN', {'default': False, 'tooltip': 'Upscale the final video latent and run a fresh video-only refinement; audio is retained.'}),
+                'upscale_and_refine': ('BOOLEAN', {'default': False, 'tooltip': 'Upscale the stage 2 video latent and optionally refine it; audio is retained. When disabled, both outputs share the original latent and the upscaled output controls are ignored.'}),
             },
             'optional': {
                 'stage_1_lora_stack': ('LORA_STACK', {'tooltip': 'LoRAs active during the first stage, on top of the shared model patches.'}),
@@ -95,9 +96,10 @@ class VTSMiniMaxH3SplitSampler:
             },
         }
 
-    RETURN_TYPES = ('LATENT',)
-    RETURN_NAMES = ('latent',)
-    OUTPUT_TOOLTIPS = ('Final stage 2 latent, or the upscaled and refined latent.',)
+    RETURN_TYPES = ('LATENT', 'LATENT')
+    RETURN_NAMES = ('original_latent', 'upscaled_latent')
+    OUTPUT_TOOLTIPS = ('Completed stage 2 video and audio latent before upscaling or refinement.',
+                       'Upscaled video latent with optional refinement and retained audio; when disabled, the same output as original_latent.')
     FUNCTION = 'sample'
     CATEGORY = 'VTS/sampling'
     DESCRIPTION = 'Run two LoRA stages in one uninterrupted MiniMax H3 sampling pass, optionally followed by video-only upscale and refinement.'
@@ -121,14 +123,15 @@ class VTSMiniMaxH3SplitSampler:
                 raise ValueError('Different stage LoRAs require the native res_multistep or LCM sampler; res_multistep is the tested choice.')
             set_stage(0)
         out = _sample(stage_model, latent_image, sampler, sigmas, seed, cfg, positive, negative, set_stage, split_step)
+        original = out
         if not upscale_and_refine:
-            return (out,)
+            return (original, None)
 
         out = MiniMaxH3LatentUpscaleWithModel.execute(upscale_model, out, upscale_width, upscale_height)[0]
         _av_samples(out)
         if refine_sigmas is None:
             if refine_denoise == 0:
-                return (out,)
+                return (original, out)
             refine_sigmas = BasicScheduler.execute(model, refine_scheduler, refine_steps, refine_denoise)[0]
         if refine_sigmas.ndim != 1 or len(refine_sigmas) < 2:
             raise ValueError('Split Sampler VTS refinement sigmas must contain at least one step.')
@@ -137,7 +140,7 @@ class VTSMiniMaxH3SplitSampler:
                       seed if refine_seed == -1 else refine_seed, cfg if refine_cfg == -1 else refine_cfg,
                       positive if refine_positive is None else refine_positive,
                       negative if refine_negative is None else refine_negative, video_only=True)
-        return (out,)
+        return (original, out)
 
 
 NODE_CLASS_MAPPINGS = {'VTSMiniMaxH3SplitSampler': VTSMiniMaxH3SplitSampler}
