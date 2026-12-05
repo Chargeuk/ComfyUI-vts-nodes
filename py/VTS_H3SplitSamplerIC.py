@@ -16,7 +16,7 @@ _utils = os.path.join(_node_dir, "vtsUtils")
 if _utils not in sys.path:
     sys.path.append(_utils)
 from vts_latent_nodes import disk_latent_node
-from vts_h3_ic import preflight, refine
+from vts_h3_ic import AUDIO_MODES, _validate_audio_mode, preflight, refine
 from vts_h3_ic_time import select_sigmas
 import vts_h3_ic_paths as ic_paths
 from VTS_H3SplitSampler import VTSMiniMaxH3SplitSampler, _av_samples
@@ -69,6 +69,7 @@ class VTSMiniMaxH3SplitSamplerIC:
             "timestep_source": (sources, {"default": ic_paths.AUTO, "tooltip": "Auto uses a matching prepared cache; choose a reference file to prepare a new schedule."}),
             "timestep_cache": (caches, {"default": "default" if "default" in caches else "None", "tooltip": "Existing directory in the registered H3 IC timesteps folders."}),
             "canonical_basis_path": (ic_paths.basis_options(), {"default": ic_paths.AUTO, "tooltip": "Auto uses the registered stock Ref2VA basis; select a registered model for a custom basis."}),
+            "audio_mode": (list(AUDIO_MODES), {"default": AUDIO_MODES[0], "tooltip": "Choose the audio context for video refinement. Original draft audio may improve lip sync experimentally; the original soundtrack is always preserved."}),
         })
         return {"required": required, "optional": optional}
 
@@ -84,9 +85,10 @@ class VTSMiniMaxH3SplitSamplerIC:
                lms_lora="None", strength_ic=1.0, strength_lms=1.0,
                additional_ic_acceleration=_ACCEL[0], refinement_sigma_schedule=_SCHEDULE[0], refine_sigmas=None,
                refine_seed=-1, refine_prompt="", silence_path="", timestep_source="", timestep_cache="",
-               canonical_basis_path="", audio_vae=None):
+               canonical_basis_path="", audio_vae=None, audio_mode=AUDIO_MODES[0]):
         started = time.monotonic()
         if upscale_and_refine:
+            _validate_audio_mode(audio_mode)
             if upscale_model is None or clip is None or video_vae is None:
                 raise ValueError("IC refinement requires an upscaler, CLIP and video VAE")
             if upscale_width <= 0 or upscale_height <= 0 or upscale_width % 32 or upscale_height % 32:
@@ -98,10 +100,11 @@ class VTSMiniMaxH3SplitSamplerIC:
                 logging.warning("[VTS IC] Custom sigma schedules have unverified IC quality")
             ic_sigmas = select_sigmas(schedule, refine_sigmas if schedule == "custom" else None)
             ic_paths.register_paths()
-            if silence_path and silence_path != "None":
-                silence_path = ic_paths.resolve_file(ic_paths.SILENCE, silence_path, legacy_absolute=True)
-            else:
-                silence_path = ""
+            if audio_mode == AUDIO_MODES[0]:
+                if silence_path and silence_path != "None":
+                    silence_path = ic_paths.resolve_file(ic_paths.SILENCE, silence_path, legacy_absolute=True)
+                else:
+                    silence_path = ""
             if additional_ic_acceleration == _ACCEL[0]:
                 timestep_source = (ic_paths.resolve_file(ic_paths.REFERENCE, timestep_source, legacy_absolute=True)
                                    if timestep_source and timestep_source != ic_paths.AUTO else "")
@@ -110,7 +113,7 @@ class VTSMiniMaxH3SplitSamplerIC:
             if strength_lms:
                 canonical_basis_path = ic_paths.resolve_basis(canonical_basis_path)
             preflight(ic_lora, hyperflow_lora, lms_lora, strength_ic, strength_lms,
-                      additional_ic_acceleration, silence_path, timestep_source, timestep_cache)
+                      additional_ic_acceleration, silence_path, timestep_source, timestep_cache, audio_mode)
         logging.info("[VTS IC] Starting two-stage draft sampling; switch after step %d", split_step)
         first_pass = VTSMiniMaxH3SplitSampler.sample._vts_latent_original
         original, _ = first_pass(self, model, positive, negative, latent_image, sampler, sigmas, split_step,
@@ -125,7 +128,7 @@ class VTSMiniMaxH3SplitSamplerIC:
         out = refine(model, original, upscaled, clip, video_vae, ic_lora, hyperflow_lora, lms_lora,
                      strength_ic, strength_lms, additional_ic_acceleration, ic_sigmas,
                      seed if refine_seed == -1 else refine_seed, refine_prompt, silence_path,
-                     timestep_source, timestep_cache, canonical_basis_path, audio_vae)
+                     timestep_source, timestep_cache, canonical_basis_path, audio_vae, audio_mode)
         logging.info("[VTS IC] Draft and refinement complete in %.1fs", time.monotonic() - started)
         return original, out
 

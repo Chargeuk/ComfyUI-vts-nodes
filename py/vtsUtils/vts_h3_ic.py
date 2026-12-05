@@ -72,16 +72,25 @@ def _path(name):
     return resolve_file("loras", name)
 
 
+AUDIO_MODES = ("Silence", "Original draft audio")
+
+
+def _validate_audio_mode(audio_mode):
+    if audio_mode not in AUDIO_MODES:
+        raise ValueError(f"Unknown IC refinement audio setting {audio_mode!r}")
+
+
 def preflight(ic_lora, hyperflow_lora, lms_lora, strength_ic, strength_lms, acceleration,
-              silence_path, timestep_source, timestep_cache):
+              silence_path, timestep_source, timestep_cache, audio_mode=AUDIO_MODES[0]):
     """Check only required paths before the expensive, otherwise unchanged draft."""
+    _validate_audio_mode(audio_mode)
     if not all(math.isfinite(float(v)) for v in (strength_ic, strength_lms)):
         raise ValueError("IC and LMS strengths must be finite")
     if strength_ic:
         _path(ic_lora)
     if strength_lms:
         _path(lms_lora)
-    if not silence_path or not os.path.isfile(silence_path):
+    if audio_mode == AUDIO_MODES[0] and (not silence_path or not os.path.isfile(silence_path)):
         raise ValueError("IC refinement requires the official silent-audio latent safetensors file")
     if acceleration == "Published recipe — HyperFlow":
         _path(hyperflow_lora)
@@ -274,7 +283,9 @@ def _reference(clip, vae, draft, width, height, prompt):
 
 def refine(model, draft, upscaled, clip, vae, ic_lora, hyperflow_lora, lms_lora,
            strength_ic, strength_lms, acceleration, sigmas, seed, prompt,
-           silence_path, timestep_source, timestep_cache, canonical_basis_path, audio_vae=None):
+           silence_path, timestep_source, timestep_cache, canonical_basis_path, audio_vae=None,
+           audio_mode=AUDIO_MODES[0]):
+    _validate_audio_mode(audio_mode)
     started = time.monotonic()
     video, audio = draft["samples"].tensors
     if video.shape[0] != 1:
@@ -293,9 +304,10 @@ def refine(model, draft, upscaled, clip, vae, ic_lora, hyperflow_lora, lms_lora,
             or not torch.isfinite(target_video).all()):
         raise ValueError("IC upscaled video must preserve draft batch, channels and frame count and contain finite values")
     conditioning = _reference(clip, vae, draft, target_video.shape[-1] * 16, target_video.shape[-2] * 16, prompt)
-    silence = _silence(silence_path, audio, audio_vae)
+    # The sampler may write in-place; never expose the draft soundtrack to it.
+    sampling_audio = _silence(silence_path, audio, audio_vae) if audio_mode == AUDIO_MODES[0] else audio.clone()
     internal = upscaled.copy()
-    internal["samples"] = comfy.nested_tensor.NestedTensor((target_video, silence))
+    internal["samples"] = comfy.nested_tensor.NestedTensor((target_video, sampling_audio))
     internal.pop("noise_mask", None)
     # Clones share the underlying model and object-patch backup dictionary.
     # Preserve the incoming state, which may already include a sampling patch.
@@ -352,7 +364,7 @@ def refine(model, draft, upscaled, clip, vae, ic_lora, hyperflow_lora, lms_lora,
     samples = internal["samples"]
     noise = comfy.sample.prepare_noise(samples, seed, internal.get("batch_index"))
     noise = comfy.nested_tensor.NestedTensor((noise.tensors[0], torch.zeros_like(noise.tensors[1])))
-    mask = comfy.nested_tensor.NestedTensor((torch.ones_like(target_video[:, :1]), torch.zeros_like(silence[:, :1])))
+    mask = comfy.nested_tensor.NestedTensor((torch.ones_like(target_video[:, :1]), torch.zeros_like(sampling_audio[:, :1])))
     preview = latent_preview.prepare_callback(refined_model, len(sigmas) - 1)
 
     def callback(index, x0, x, total):

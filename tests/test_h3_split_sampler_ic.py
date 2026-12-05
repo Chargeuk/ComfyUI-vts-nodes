@@ -297,7 +297,8 @@ def test_virtual_projection_rows_keep_colliding_endpoints_separate():
 
 
 @pytest.mark.parametrize("acceleration", node._ACCEL)
-def test_ic_hooks_cover_condition_preparation_and_preserve_audio(monkeypatch, acceleration):
+@pytest.mark.parametrize("audio_mode", runtime.AUDIO_MODES)
+def test_ic_hooks_cover_condition_preparation_and_preserve_audio(monkeypatch, acceleration, audio_mode):
     monkeypatch.setattr(runtime, "patcher_adapters", fake_patcher_adapters)
     draft, upscaled = latent(), latent()
     video, audio = draft["samples"].tensors
@@ -315,12 +316,16 @@ def test_ic_hooks_cover_condition_preparation_and_preserve_audio(monkeypatch, ac
     hook = LinearDelta(token_layer, torch.ones(1, 1), torch.ones(1, 1))
     monkeypatch.setattr(runtime.MiniMaxH3SigmaShift, "execute", lambda *a: (clone,))
     monkeypatch.setattr(runtime, "_reference", lambda *a: [[torch.ones(1), {}]])
-    monkeypatch.setattr(runtime, "_silence", lambda *a: torch.zeros_like(audio))
+    def silence(*args):
+        if audio_mode == "Original draft audio":
+            pytest.fail("original-audio mode must not load or encode silence")
+        return torch.zeros_like(audio)
+    monkeypatch.setattr(runtime, "_silence", silence)
     monkeypatch.setattr(runtime, "_path", lambda name: name)
     monkeypatch.setattr(runtime, "_load_adapter", lambda name: ({"dummy": torch.ones(1)}, {"lora_alpha": "1", "lora_rank": "1"}))
     monkeypatch.setattr(runtime, "diffusers_hooks", lambda dm, tensors, *a, **kw: [hook] if not kw else [])
     monkeypatch.setattr(runtime, "_diffusers_pairs", lambda tensors, **kw: tensors)
-    monkeypatch.setattr(runtime.comfy.sample, "prepare_noise", lambda samples, *a: NestedTensor(tuple(torch.zeros_like(t) for t in samples.tensors)))
+    monkeypatch.setattr(runtime.comfy.sample, "prepare_noise", lambda samples, *a: NestedTensor(tuple(torch.ones_like(t) for t in samples.tensors)))
     monkeypatch.setattr(runtime.latent_preview, "prepare_callback", lambda *a: lambda *a: None)
     monkeypatch.setattr(runtime.comfy.samplers, "sampler_object", lambda name: object())
     if acceleration == node._ACCEL[0]:
@@ -334,11 +339,19 @@ def test_ic_hooks_cover_condition_preparation_and_preserve_audio(monkeypatch, ac
         clone.object_patches_backup["model_sampling"] = base.model_sampling
         base.model_sampling = shifted
         torch.testing.assert_close(token_layer(torch.ones(1, 1)), torch.ones(1, 1))
+        actual_audio = samples.tensors[1]
+        expected_audio = original_audio if audio_mode == "Original draft audio" else torch.zeros_like(audio)
+        torch.testing.assert_close(actual_audio, expected_audio, rtol=0, atol=0)
+        assert actual_audio is not audio and actual_audio.data_ptr() != audio.data_ptr()
+        assert actual_audio.shape == audio.shape and actual_audio.dtype == audio.dtype and actual_audio.device == audio.device
+        assert torch.count_nonzero(noise.tensors[1]) == 0
+        assert torch.count_nonzero(kwargs["noise_mask"].tensors[1]) == 0
         kwargs["callback"](0, None, None, 1)
-        return NestedTensor((samples.tensors[0] + 1, torch.ones_like(samples.tensors[1])))
+        actual_audio.add_(123)  # Simulate a sampler modifying its private input.
+        return NestedTensor((samples.tensors[0] + 1, actual_audio))
     monkeypatch.setattr(runtime.comfy.sample, "sample_custom", sample)
     output = runtime.refine(model, draft, upscaled, object(), object(), "ic", "hf", "lms", 1, 0,
-                            acceleration, torch.tensor([0.5, 0.0]), 5, "", "silence", "", "cache", "")
+                            acceleration, torch.tensor([0.5, 0.0]), 5, "", "silence", "", "cache", "", None, audio_mode)
     assert output["samples"].tensors[1] is audio
     torch.testing.assert_close(audio, original_audio, rtol=0, atol=0)
     torch.testing.assert_close(output["samples"].tensors[0], upscaled["samples"].tensors[0] + 1)
@@ -554,9 +567,9 @@ def test_ic_resolves_cache_and_selected_reference_at_node_boundary(ic_model_root
                 canonical_basis_path="checkpoints/basis.safetensors")
     node.VTSMiniMaxH3SplitSamplerIC().sample(**args)
     expected_source = "" if source == "Auto" else str(roots[paths.REFERENCE] / source)
-    assert seen[0][-3:] == (str(roots[paths.SILENCE] / "sound.safetensors"), expected_source,
+    assert seen[0][-4:-1] == (str(roots[paths.SILENCE] / "sound.safetensors"), expected_source,
                              str(roots[paths.TIMESTEPS] / "default"))
-    assert seen[1][-5:-1] == (str(roots[paths.SILENCE] / "sound.safetensors"), expected_source,
+    assert seen[1][-6:-2] == (str(roots[paths.SILENCE] / "sound.safetensors"), expected_source,
                               str(roots[paths.TIMESTEPS] / "default"), str(roots["checkpoints"] / "basis.safetensors"))
 
 
@@ -614,3 +627,54 @@ def test_direct_adapter_and_basis_use_shared_file_cache(tmp_path, monkeypatch):
     assert opened[-1].parent == objects and opened[-1] != adapter
     assert runtime._load_adapter(str(adapter))[1] == metadata
     assert opened[-1] == Path(comfy.utils.load_torch_file(adapter))
+
+
+def test_ic_audio_mode_schema_and_backward_compatible_defaults(ic_model_roots):
+    import inspect
+    options = node.VTSMiniMaxH3SplitSamplerIC.INPUT_TYPES()["optional"]
+    choices, config = options["audio_mode"]
+    assert choices == ["Silence", "Original draft audio"]
+    assert config["default"] == "Silence"
+    assert list(options).index("audio_mode") == list(options).index("canonical_basis_path") + 1
+    sample = node.VTSMiniMaxH3SplitSamplerIC.sample._vts_latent_original
+    assert list(inspect.signature(sample).parameters)[-2:] == ["audio_vae", "audio_mode"]
+    assert inspect.signature(sample).parameters["audio_mode"].default == "Silence"
+    assert list(inspect.signature(runtime.refine).parameters)[-2:] == ["audio_vae", "audio_mode"]
+    assert inspect.signature(runtime.refine).parameters["audio_mode"].default == "Silence"
+    assert inspect.signature(runtime.preflight).parameters["audio_mode"].default == "Silence"
+
+
+def test_ic_original_audio_mode_skips_silence_lookup_and_preflight(monkeypatch):
+    args = node_args()
+    draft = latent()
+    seen = []
+    def resolve(category, *args, **kwargs):
+        if category == node.ic_paths.SILENCE:
+            pytest.fail("original-audio mode resolved a silence file")
+        return "unused"
+    monkeypatch.setattr(node.ic_paths, "resolve_file", resolve)
+    monkeypatch.setattr(node.VTSMiniMaxH3SplitSampler.sample, "_vts_latent_original", lambda *a, **k: (draft, None))
+    monkeypatch.setattr(node.MiniMaxH3LatentUpscaleWithModel, "execute", lambda *a: (draft,))
+    monkeypatch.setattr(node, "refine", lambda *a: seen.append(a) or draft)
+    args.update(upscale_and_refine=True, clip=object(), video_vae=object(), upscale_model=object(),
+                strength_ic=0, strength_lms=0, additional_ic_acceleration=node._ACCEL[1],
+                audio_mode="Original draft audio", silence_path="../../not-resolved.safetensors")
+    assert node.VTSMiniMaxH3SplitSamplerIC().sample(**args) == (draft, draft)
+    assert seen[0][-1] == "Original draft audio"
+    runtime.preflight("None", "None", "None", 0, 0, node._ACCEL[1], "missing", "", "", "Original draft audio")
+    with pytest.raises(ValueError, match="silent-audio"):
+        runtime.preflight("None", "None", "None", 0, 0, node._ACCEL[1], "missing", "", "")
+
+
+def test_ic_unknown_audio_mode_rejected_before_draft_when_enabled(monkeypatch):
+    args = node_args()
+    monkeypatch.setattr(node.VTSMiniMaxH3SplitSampler.sample, "_vts_latent_original",
+                        lambda *a, **k: pytest.fail("draft started before audio mode validation"))
+    args.update(upscale_and_refine=True, audio_mode="unknown")
+    with pytest.raises(ValueError, match="Unknown IC refinement audio"):
+        node.VTSMiniMaxH3SplitSamplerIC().sample(**args)
+    with pytest.raises(ValueError, match="Unknown IC refinement audio"):
+        runtime.preflight("None", "None", "None", 0, 0, node._ACCEL[1], "", "", "", "unknown")
+    with pytest.raises(ValueError, match="Unknown IC refinement audio"):
+        runtime.refine(None, None, None, None, None, "", "", "", 0, 0, node._ACCEL[1],
+                       None, 0, "", "", "", "", "", audio_mode="unknown")
