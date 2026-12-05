@@ -2,7 +2,16 @@ import importlib.util
 import glob
 import os
 import sys
-from .pysssss import init, get_ext_dir
+from .pysssss import init, get_comfy_dir, get_ext_dir
+
+# Install before VTS imports so their shared Comfy loader uses local snapshots.
+try:
+    from .py.vtsUtils.vts_filecache import install as _install_filecache
+    _install_filecache(get_comfy_dir())
+except Exception:
+    import logging
+    logging.getLogger(__name__).exception("VTS file cache unavailable; using the native loader")
+
 
 NODE_CLASS_MAPPINGS = {}
 NODE_DISPLAY_NAME_MAPPINGS = {}

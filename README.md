@@ -1,5 +1,24 @@
 # ComfyUI-vts-nodes
 
+## Local safetensors file cache
+
+VTS caches files loaded through ComfyUI's shared safetensors loader on Linux,
+including `.sft` files. By default, snapshots are stored in ComfyUI's
+`./tmp/filecache` with a 150 GB decimal limit. Create `vts-filecache.json` in
+the ComfyUI root to change the settings:
+
+```json
+{"enabled": true, "directory": "./tmp/filecache", "max_gb": 150}
+```
+
+Relative directories are resolved from the ComfyUI root. The original source
+must remain accessible. Cached versions used by a running cooperating process
+are retained until that process exits, so a full cache can bypass to the source.
+After lowering the limit, the next cache access trims unleased snapshots; live
+leases can temporarily keep usage above the limit and force source bypass.
+Other platforms currently use the native loader. Restart ComfyUI after changing
+settings.
+
 ## Prepared H3 models
 
 Experimental save/load nodes bundle merged MiniMax-H3 weights with VDN, SLA or
