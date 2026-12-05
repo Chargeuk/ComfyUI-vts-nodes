@@ -71,6 +71,10 @@ The published HyperFlow recipe needs projected timestep data from the original r
 
 A source pack is approximately 26 GB, and the generated projection cache also needs disk space. Keep cache output under a directory in models/h3_ic/timesteps/ and keep the cache directory intact. The program reports the actual tensor-processing progress and cache hit status. It does not download automatically from the node or silently approximate missing data.
 
+## Adapter memory behavior
+
+FFN adapter updates are processed in 4,096-row chunks to bound temporary activation memory. Converted adapter factors are created lazily and scoped to each transformer block, then released when block processing returns, raises an error, or is cancelled. Compatible quantized fused FFN execution is preserved, and existing patches from other extensions remain installed.
+
 ## Limits and troubleshooting
 
 - IC refinement requires batch size one and an H3 model with native reference conditioning. The vision/text embedding is run through the native H3 token refiner before sampling.
@@ -79,7 +83,7 @@ A source pack is approximately 26 GB, and the generated projection cache also ne
 - IC, HyperFlow and LMS are separate adapters. Setting one strength to zero affects only that adapter, subject to the HyperFlow mode choice above.
 - Without the required IC assets or a matching HyperFlow cache, enabled refinement fails with a clear error. There is no fake fallback. Disable upscale_and_refine to run only the unchanged two-stage draft path.
 - The node executes the draft and refinement together. Changing its IC inputs or settings reruns the draft on the next execution.
-- Synthetic CPU integration validates native sampling, adapter application and restoration behavior. Natural video quality with production weights and clips has not been validated.
+- Focused CPU integration and the full-size real-assets neutral refinement were validated separately. See [H3 IC memory validation](H3_IC_MEMORY_VALIDATION.md) for dynamic patcher verification, measured sampling memory, step timings, and the synthetic adapter microbenchmarks. The full proof used a zero-latent draft and headless NoPreviews; it validates execution and resource use, not visual quality with production prompts or clips.
 
 ## Example
 
