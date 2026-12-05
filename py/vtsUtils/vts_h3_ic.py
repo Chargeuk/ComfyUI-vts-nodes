@@ -20,7 +20,7 @@ import node_helpers
 from comfy_extras.nodes_minimax_h3 import MiniMaxH3ReferenceToVideo, MiniMaxH3SigmaShift, _encode_ref_audio
 from comfy.ldm.minimax.model import FRAME_PER_TOKEN
 
-from vts_h3_ic_adapters import diffusers_hooks, native_lora_hooks, run_with_hooks
+from vts_h3_ic_adapters import diffusers_hooks, native_lora_hooks, patcher_adapters
 from vts_h3_ic_projection import ICProjectionHooks
 from vts_h3_ic_time import prepare_timestep_data, select_sigmas
 from vts_h3_ic_paths import file_options, resolve_file
@@ -366,7 +366,8 @@ def refine(model, draft, upscaled, clip, vae, ic_lora, hyperflow_lora, lms_lora,
                                           callback=callback, disable_pbar=not comfy.utils.PROGRESS_BAR_ENABLED, seed=seed)
     logging.info("[VTS IC] Starting refinement; %d steps", len(sigmas) - 1)
     try:
-        result = run_with_hooks(hooks, sample)
+        with patcher_adapters(refined_model, hooks, list(dm.blocks) + list(dm.token_refiner.blocks)):
+            result = sample()
         if not isinstance(result, comfy.nested_tensor.NestedTensor) or len(result.tensors) != 2:
             raise ValueError("IC sampler returned an invalid H3 audio/video latent")
         if result.tensors[0].shape != target_video.shape or not torch.isfinite(result.tensors[0]).all():

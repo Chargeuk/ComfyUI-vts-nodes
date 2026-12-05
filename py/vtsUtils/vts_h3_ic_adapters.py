@@ -1,11 +1,15 @@
 """H3 IC Diffusers LoRA mapping and reversible, non-merging linear hooks."""
 
+from contextlib import contextmanager
+import inspect
 import math
 import re
 
 import torch
 import torch.nn.functional as F
 
+
+_ADAPTER_ROWS = 4096
 
 _BLOCK = re.compile(r"^transformer\.(?:transformer_blocks\.(\d+)|token_refiner\.refiner_blocks\.(\d+))\.(.+)$")
 _LEAVES = {
@@ -53,10 +57,14 @@ class LinearDelta:
         self.module, self.down, self.up = module, down, up
         self.strength, self.part = float(strength), part
         self.original = None
+        self.group = [self]
+        self._scope = False
+        self._cached_factors = None
         self.instance_forward = None
         self.had_instance_forward = False
         self.had_force_forward = False
         self.instance_force_forward = None
+        self.prior_force_forward = False
 
     def inject(self):
         if self.original is not None:
@@ -65,21 +73,39 @@ class LinearDelta:
         self.instance_forward = self.module.__dict__.get("forward")
         self.had_force_forward = "comfy_force_forward" in self.module.__dict__
         self.instance_force_forward = self.module.__dict__.get("comfy_force_forward")
+        self.prior_force_forward = getattr(self.module, "comfy_force_forward", False)
         self.original = self.module.forward
         self.module.comfy_force_forward = True
         self.module.forward = self.forward
 
     def forward(self, x, *args, **kwargs):
-        result = self.original(x, *args, **kwargs)
-        down = self.down.to(device=x.device, dtype=x.dtype)
-        up = self.up.to(device=x.device, dtype=x.dtype)
-        delta = F.linear(F.linear(x, down), up).to(result.dtype) * self.strength
-        if self.part is None:
-            return result + delta
-        # Avoid in-place modification: outputs may be views shared with other hooks.
-        chunks = list(result.chunk(3, dim=-1))
-        chunks[self.part] = chunks[self.part] + delta
-        return torch.cat(chunks, dim=-1)
+        return self.apply(self.original(x, *args, **kwargs), x)
+
+    def apply(self, result, x):
+        # Clone once: a custom forward can return a view that its owner still uses.
+        output = result.clone(memory_format=torch.contiguous_format)
+        rows = x.reshape(-1, x.shape[-1])
+        target = output.reshape(-1, output.shape[-1])
+        key = (x.device, x.dtype)
+        if self._scope and self._cached_factors is not None and self._cached_factors[0] == key:
+            factors = self._cached_factors[1]
+        else:
+            factors = [(hook, hook.down.to(device=x.device, dtype=x.dtype),
+                        hook.up.to(device=x.device, dtype=x.dtype)) for hook in self.group]
+            if self._scope:
+                self._cached_factors = (key, factors)
+        for start in range(0, rows.shape[0], _ADAPTER_ROWS):
+            stop = min(start + _ADAPTER_ROWS, rows.shape[0])
+            for hook, down, up in factors:
+                delta = F.linear(F.linear(rows[start:stop], down), up).to(result.dtype)
+                delta.mul_(hook.strength)
+                if hook.part is None:
+                    target[start:stop].add_(delta)
+                else:
+                    width = output.shape[-1] // 3
+                    target[start:stop, hook.part * width:(hook.part + 1) * width].add_(delta)
+                del delta
+        return output
 
     def eject(self):
         if self.original is None:
@@ -93,6 +119,123 @@ class LinearDelta:
         else:
             del self.module.comfy_force_forward
         self.original = self.instance_forward = None
+        self._scope = False
+        self._cached_factors = None
+
+
+def _fused_mlp_chunk(mlp, x, hook):
+    # Module-owned forwards or foreign bypass hooks must retain their own semantics.
+    import comfy.model_management
+    import comfy.ops
+    from comfy.quant_ops import QuantizedTensor
+
+    linear = mlp.fc2
+    if (hook.had_instance_forward or hook.prior_force_forward or
+            not isinstance(linear, comfy.ops.MixedPrecisionOp) or
+            not isinstance(linear.weight, QuantizedTensor) or
+            comfy.model_management.in_training or linear._full_precision_mm):
+        return NotImplemented
+    hidden = mlp.fc1(x)
+    comfy.ops.run_every_op()
+    with comfy.ops.CastBiasWeightContext(linear, hidden, offloadable=True,
+                                          compute_dtype=hidden.dtype, want_requant=True) as (weight, bias):
+        base = comfy.ops._try_quantized_linear_input_act(hidden, weight, bias, "swiglu", None, 0.0, None, None)
+    activated = comfy.ops._eager_input_act(hidden, "swiglu")
+    if base is NotImplemented:
+        # The module forward retains all patches and IC updates; reuse FC1 output.
+        return linear(activated)
+    return hook.apply(base, activated)
+
+
+def _bounded_mlp_forward(mlp, original, fc2_hook=None):
+    # Preserve the native or known KJ row-wise forward; arbitrary wrappers may mix tokens.
+    method = getattr(original, "__func__", None)
+    native = method is type(mlp).forward and type(mlp).__module__ == "comfy.ldm.minimax.model"
+    kj = (getattr(method, "__module__", "").replace("\\", "/").endswith("minimax_nodes")
+          and "MiniMaxFFNChunkPatch.__get__.<locals>.wrapped_forward" in getattr(method, "__qualname__", ""))
+    if not (native or kj):
+        return None
+    kj_config = inspect.getclosurevars(method).nonlocals.get("self") if kj else None
+    if kj and (kj_config is None or not hasattr(kj_config, "num_chunks") or not hasattr(kj_config, "seq_threshold")):
+        return None
+    def forward(x, *args, **kwargs):
+        if kj:
+            mlp.kj_num_chunks = kj_config.num_chunks
+            mlp.kj_seq_threshold = kj_config.seq_threshold
+        if x.ndim != 2 or args or kwargs:
+            return original(x, *args, **kwargs)
+        output = None
+        for start in range(0, x.shape[0], _ADAPTER_ROWS):
+            end = min(start + _ADAPTER_ROWS, x.shape[0])
+            chunk = x[start:end]
+            value = _fused_mlp_chunk(mlp, chunk, fc2_hook) if fc2_hook is not None else NotImplemented
+            if value is NotImplemented:
+                value = original(chunk)
+            if output is None:
+                output = value.new_empty((x.shape[0], *value.shape[1:]))
+            output[start:end].copy_(value)
+        return original(x) if output is None else output
+    return forward
+
+
+class BlockAdapterScope:
+    """Keep converted factors only while their owning block is executing."""
+
+    def __init__(self, blocks, hooks):
+        self.blocks, self.hooks = blocks, hooks
+        self.handles = []
+        self.mlp_states = {}
+
+    def inject(self):
+        try:
+            for block in self.blocks:
+                modules = set(block.modules())
+                leaders = [hook for hook in self.hooks if isinstance(hook, LinearDelta)
+                           and hook.original is not None and hook.module in modules]
+                if not leaders:
+                    continue
+                def enter(_module, _args, leaders=leaders):
+                    for hook in leaders:
+                        hook._scope = True
+                    mlp = getattr(_module, "mlp", None)
+                    if mlp is not None:
+                        original = mlp.forward
+                        fc2_hook = next((hook for hook in leaders if hook.module is getattr(mlp, "fc2", None)), None)
+                        bounded = _bounded_mlp_forward(mlp, original, fc2_hook)
+                        if bounded is not None:
+                            self.mlp_states[mlp] = ("forward" in mlp.__dict__, mlp.__dict__.get("forward"))
+                            mlp.forward = bounded
+                def leave(_module, _args, output, leaders=leaders):
+                    for hook in leaders:
+                        hook._cached_factors = None
+                        hook._scope = False
+                    mlp = getattr(_module, "mlp", None)
+                    if mlp in self.mlp_states:
+                        had, value = self.mlp_states.pop(mlp)
+                        if had:
+                            mlp.forward = value
+                        else:
+                            del mlp.forward
+                self.handles.append(block.register_forward_pre_hook(enter))
+                self.handles.append(block.register_forward_hook(leave, always_call=True))
+        except BaseException:
+            self.eject()
+            raise
+
+    def eject(self):
+        for handle in reversed(self.handles):
+            handle.remove()
+        self.handles.clear()
+        for mlp, (had, value) in self.mlp_states.items():
+            if had:
+                mlp.forward = value
+            else:
+                del mlp.forward
+        self.mlp_states.clear()
+        for hook in self.hooks:
+            if isinstance(hook, LinearDelta):
+                hook._cached_factors = None
+                hook._scope = False
 
 
 def diffusers_hooks(diffusion_model, tensors, strength=1.0, alpha=None):
@@ -124,17 +267,103 @@ def diffusers_hooks(diffusion_model, tensors, strength=1.0, alpha=None):
     return hooks
 
 
+class AdapterInjection:
+    """Group module updates and restore them before any enclosing injection ejects."""
+
+    def __init__(self, hooks, blocks):
+        self.hooks = hooks
+        self.blocks = blocks
+        self.installed = []
+        self.leaders = {}
+
+    def inject(self, _patcher=None):
+        if self.installed:
+            return
+        try:
+            for hook in self.hooks:
+                if isinstance(hook, LinearDelta):
+                    leader = self.leaders.get(hook.module)
+                    if leader is not None:
+                        leader.group.append(hook)
+                        continue
+                    hook.group = [hook]
+                    self.leaders[hook.module] = hook
+                self.installed.append(hook)
+                hook.inject()
+            scope = BlockAdapterScope(self.blocks, list(self.leaders.values()))
+            self.installed.append(scope)
+            scope.inject()
+        except BaseException:
+            self.eject()
+            raise
+
+    def eject(self, _patcher=None):
+        error = None
+        for hook in reversed(self.installed):
+            try:
+                hook.eject()
+            except BaseException as exc:
+                if error is None:
+                    error = exc
+        self.installed.clear()
+        for hook in self.leaders.values():
+            hook.group = [hook]
+            hook._cached_factors = None
+            hook._scope = False
+        self.leaders.clear()
+        if error is not None:
+            raise error
+
+
+@contextmanager
+def patcher_adapters(patcher, hooks, blocks):
+    """Own a temporary injection without changing foreign injection objects."""
+    from comfy.patcher_extension import PatcherInjection
+
+    if patcher.skip_injection:
+        raise ValueError("IC adapters require model injections to be enabled")
+    manager = AdapterInjection(hooks, blocks)
+    previous = patcher.injections
+    was_injected = patcher.is_injected
+    wrapped = {}
+    for key, injections in previous.items():
+        wrapped[key] = []
+        for injection in injections:
+            def eject(p, injection=injection):
+                manager.eject(p)
+                injection.eject(p)
+            wrapped[key].append(PatcherInjection(injection.inject, eject))
+    name = "vts_h3_ic_adapters"
+    while name in wrapped:
+        name += "_"
+    wrapped[name] = [PatcherInjection(manager.inject, manager.eject)]
+    try:
+        with patcher.use_ejected():
+            patcher.injections = wrapped
+        yield
+    finally:
+        try:
+            with patcher.use_ejected():
+                manager.eject()
+                patcher.injections = previous
+        finally:
+            manager.eject()
+            patcher.injections = previous
+        if patcher.is_injected != was_injected:
+            if was_injected:
+                patcher.inject_model()
+            else:
+                patcher.eject_model()
+
+
 def run_with_hooks(hooks, call, *args, **kwargs):
     """Restore original forwards on success, errors, cancellation, and partial injection."""
-    installed = []
+    manager = AdapterInjection(hooks, [])
     try:
-        for hook in hooks:
-            installed.append(hook)
-            hook.inject()
+        manager.inject()
         return call(*args, **kwargs)
     finally:
-        for hook in reversed(installed):
-            hook.eject()
+        manager.eject()
 
 
 def native_lora_hooks(model, tensors, strength):

@@ -1,5 +1,6 @@
 """CPU fixture coverage for the combined H3 IC node and its temporary hooks."""
 
+from contextlib import contextmanager
 import importlib.util
 import os
 from pathlib import Path
@@ -23,8 +24,18 @@ sys.path.insert(0, str(ROOT / "py" / "vtsUtils"))
 import VTS_H3SplitSamplerIC as node
 import VTS_H3SplitSampler as legacy
 import vts_h3_ic as runtime
-from vts_h3_ic_adapters import LinearDelta, run_with_hooks
+from vts_h3_ic_adapters import AdapterInjection, LinearDelta, run_with_hooks
 from vts_h3_ic_projection import ICProjectionHooks
+
+
+@contextmanager
+def fake_patcher_adapters(_patcher, hooks, blocks):
+    manager = AdapterInjection(hooks, blocks)
+    try:
+        manager.inject()
+        yield
+    finally:
+        manager.eject()
 
 
 def latent():
@@ -287,12 +298,13 @@ def test_virtual_projection_rows_keep_colliding_endpoints_separate():
 
 @pytest.mark.parametrize("acceleration", node._ACCEL)
 def test_ic_hooks_cover_condition_preparation_and_preserve_audio(monkeypatch, acceleration):
+    monkeypatch.setattr(runtime, "patcher_adapters", fake_patcher_adapters)
     draft, upscaled = latent(), latent()
     video, audio = draft["samples"].tensors
     original_audio = audio.clone()
     token_layer = nn.Linear(1, 1, bias=False)
     token_layer.weight.data.zero_()
-    dm = SimpleNamespace(token_layer=token_layer)
+    dm = SimpleNamespace(token_layer=token_layer, blocks=[], token_refiner=SimpleNamespace(blocks=[]))
     sampling = object()
     shifted = object()
     base = SimpleNamespace(diffusion_model=dm, model_sampling=sampling)
@@ -349,6 +361,7 @@ def test_hooks_restore_original_forward_and_flags_on_failure(exc):
 @pytest.mark.parametrize("exc", [RuntimeError("sample failed"), KeyboardInterrupt()])
 @pytest.mark.parametrize("preexisting_backup", [False, True])
 def test_refinement_failure_restores_sampling_and_hook(monkeypatch, exc, preexisting_backup):
+    monkeypatch.setattr(runtime, "patcher_adapters", fake_patcher_adapters)
     draft, upscaled = latent(), latent()
     audio = draft["samples"].tensors[1]
     saved_audio = audio.clone()
@@ -356,7 +369,7 @@ def test_refinement_failure_restores_sampling_and_hook(monkeypatch, exc, preexis
     original_sampling, temporary_sampling = object(), object()
     baseline_sampling = object()
     shared_backups = {"model_sampling": baseline_sampling} if preexisting_backup else {}
-    base = SimpleNamespace(diffusion_model=SimpleNamespace(layer=layer), model_sampling=original_sampling)
+    base = SimpleNamespace(diffusion_model=SimpleNamespace(layer=layer, blocks=[], token_refiner=SimpleNamespace(blocks=[])), model_sampling=original_sampling)
     model = SimpleNamespace(model=base, object_patches={"model_sampling": original_sampling} if preexisting_backup else {},
                             object_patches_backup=shared_backups, model_options={"transformer_options": {}})
     clone = SimpleNamespace(model=base, object_patches={"model_sampling": temporary_sampling},
