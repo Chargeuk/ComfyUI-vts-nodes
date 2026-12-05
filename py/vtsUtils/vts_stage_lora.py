@@ -22,6 +22,7 @@ _utils_dir = os.path.dirname(__file__)
 if _utils_dir not in sys.path:
     sys.path.append(_utils_dir)
 from vts_filecache_access import cached_path
+from vts_refine_lora import RefinementInjection, optimized_hooks
 
 
 class _DraftResidency:
@@ -298,7 +299,7 @@ def prepare_stage_loras(model, first_stack, second_stack=None, *, switch_stages=
             else:
                 tensors = comfy.utils.load_torch_file(path, safe_load=True)
             if any(".curve_A" in key or ".curve_B" in key for key in tensors):
-                prepared = _prepare_curves(model, tensors, name, strength, stage, state, switch_stages)
+                prepared = _prepare_curves(model, tensors, name, strength, stage, state, True)
             else:
                 # Some native conversions rename keys in place; keep the cached
                 # materialized tensors reusable for another stack occurrence.
@@ -318,7 +319,7 @@ def prepare_stage_loras(model, first_stack, second_stack=None, *, switch_stages=
                         module = model.model.get_submodule(key[:-7])
                     except AttributeError as exc:
                         raise ValueError(f"LoRA {name!r} targets missing model module {key[:-7]!r}") from exc
-                    prepared.append(_StageHook(module, adapter, strength, stage, state, switch_stages))
+                    prepared.append(_StageHook(module, adapter, strength, stage, state, True))
             stage_hooks[index].extend(prepared)
             # Match per target and occurrence, independently of stack order.
             target_counts = {}
@@ -345,7 +346,20 @@ def prepare_stage_loras(model, first_stack, second_stack=None, *, switch_stages=
         if error is not None:
             raise error
 
+    refinement = None
+    if not switch_stages:
+        dm = getattr(model.model, "diffusion_model", None)
+        blocks = list(getattr(dm, "blocks", ()))
+        blocks.extend(getattr(getattr(dm, "token_refiner", None), "blocks", ()))
+        refinement = RefinementInjection(optimized_hooks(stage_hooks[0], _StageHook), blocks)
+
     def sample_with_loras(executor, *args, **kwargs):
+        if refinement is not None:
+            try:
+                refinement.inject()
+                return executor(*args, **kwargs)
+            finally:
+                refinement.eject()
         try:
             running[0] = True
             # Both wrapper stacks remain installed, matching the original force

@@ -654,3 +654,302 @@ def test_draft_materializes_file_tensors_once_and_reuses_them(setup, monkeypatch
     assert not hasattr(prepared[0].untyped_storage(), "_comfy_tensor_file_slice")
     assert files["shared"]["payload"] is source
     torch.testing.assert_close(prepared[0], source)
+
+
+def test_refinement_plain_updates_match_native_bypass_and_release(monkeypatch):
+    from comfy.weight_adapter.lora import LoRAAdapter
+    from vts_refine_lora import RefinementInjection, _RefineDelta, optimized_hooks
+
+    monkeypatch.setattr(stage.comfy.model_management, "get_torch_device", lambda: torch.device("cpu"))
+    torch.manual_seed(100)
+    layer = nn.Linear(8, 6)
+    x = torch.randn(4101, 8)
+    weights = [(torch.randn(6, 3), torch.randn(3, 8), 1.5, None, None, None),
+               (torch.randn(6, 2), torch.randn(2, 8), None, None, None, None)]
+    def hooks():
+        return [stage._StageHook(layer, LoRAAdapter(set(), values), strength, None, [0], True)
+                for values, strength in zip(weights, (0.25, -0.5))]
+    legacy = hooks()
+    for hook in legacy:
+        hook.inject()
+    expected = layer(x)
+    for hook in reversed(legacy):
+        hook.eject()
+    original = layer(x)
+    assert not torch.equal(expected, original)
+    prepared = optimized_hooks(hooks(), stage._StageHook)
+    assert all(isinstance(hook, _RefineDelta) for hook in prepared)
+    block = nn.Sequential(layer)
+    manager = RefinementInjection(prepared, [block])
+    manager.inject()
+    try:
+        torch.testing.assert_close(block(x), expected, rtol=1e-5, atol=2e-6)
+        assert len(manager.leaders[layer].group) == 2
+    finally:
+        manager.eject()
+    assert all(hook._cached_factors is None and not hook._scope for hook in prepared)
+    torch.testing.assert_close(layer(x), original)
+    assert layer.comfy_force_forward is False
+
+
+def test_refinement_mixed_target_retains_native_hook_order_and_cpu_weights(monkeypatch):
+    from comfy.weight_adapter.lora import LoRAAdapter
+    from vts_refine_lora import RefinementInjection, optimized_hooks
+
+    monkeypatch.setattr(stage.comfy.model_management, "get_torch_device", lambda: torch.device("cpu"))
+    layer = nn.Linear(8, 3)
+    class Transform(StandardAdapter):
+        def g(self, output):
+            return output * 2
+    up, down = torch.ones(3, 2), torch.ones(2, 8)
+    def hooks():
+        return [stage._StageHook(layer, LoRAAdapter(set(), (up, down, None, None, None, None)), .5, None, [0], True),
+                stage._StageHook(layer, Transform(), 1, None, [0], True),
+                stage._StageHook(layer, LoRAAdapter(set(), (up, down, None, None, None, None)), -.25, None, [0], True)]
+    x = torch.randn(4, 8)
+    legacy = hooks()
+    for hook in legacy:
+        hook.inject()
+    expected = layer(x)
+    for hook in reversed(legacy):
+        hook.eject()
+    chosen = hooks()
+    assert optimized_hooks(chosen, stage._StageHook) == chosen
+    sources = [hook.adapter.weights for hook in chosen]
+    manager = RefinementInjection(chosen, [])
+    manager.inject()
+    try:
+        torch.testing.assert_close(layer(x), expected)
+        raise KeyboardInterrupt()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        manager.eject()
+    assert all(hook.adapter.weights is source for hook, source in zip(chosen, sources))
+    assert layer.comfy_force_forward is False
+
+
+def test_refinement_block_scope_reuses_factors_and_clears_on_error(monkeypatch):
+    from comfy.weight_adapter.lora import LoRAAdapter
+    from vts_refine_lora import RefinementInjection, optimized_hooks
+
+    monkeypatch.setattr(stage.comfy.model_management, "get_torch_device", lambda: torch.device("cpu"))
+    class Block(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.linear = nn.Linear(8, 3)
+        def forward(self, x, fail=False):
+            a = self.linear(x)
+            b = self.linear(x)
+            if fail:
+                raise RuntimeError("block failed")
+            return a + b
+    block = Block()
+    weights = (torch.randn(3, 2), torch.randn(2, 8), None, None, None, None)
+    hook = stage._StageHook(block.linear, LoRAAdapter(set(), weights), 1, None, [0], True)
+    chosen = optimized_hooks([hook], stage._StageHook)
+    calls = []
+    original_to = torch.Tensor.to
+    def counting_to(tensor, *args, **kwargs):
+        if tensor is chosen[0].down or tensor is chosen[0].up:
+            calls.append(tensor)
+        return original_to(tensor, *args, **kwargs)
+    monkeypatch.setattr(torch.Tensor, "to", counting_to)
+    manager = RefinementInjection(chosen, [block])
+    manager.inject()
+    calls.clear()  # Count per-block conversions, excluding injection-time dtype setup.
+    try:
+        with pytest.raises(RuntimeError, match="block failed"):
+            block(torch.randn(5, 8), fail=True)
+        assert len(calls) == 2
+        assert chosen[0]._cached_factors is None and not chosen[0]._scope
+    finally:
+        manager.eject()
+    assert chosen[0]._cached_factors is None
+
+
+def test_refinement_mlp_scope_uses_compatible_path_and_skips_foreign(monkeypatch):
+    from comfy.weight_adapter.lora import LoRAAdapter
+    import vts_refine_lora as refine
+    class MLP(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.fc1 = nn.Linear(8, 8)
+            self.fc2 = nn.Linear(8, 8)
+        def forward(self, x):
+            return self.fc2(self.fc1(x))
+    class Block(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.mlp = MLP()
+        def forward(self, x):
+            return self.mlp(x)
+    block = Block()
+    weights = (torch.ones(8, 1), torch.ones(1, 8), None, None, None, None)
+    hook = stage._StageHook(block.mlp.fc2, LoRAAdapter(set(), weights), .1, None, [0], True)
+    selected = refine.optimized_hooks([hook], stage._StageHook)
+    calls = []
+    def bounded(mlp, original, fc2_hook):
+        calls.append(fc2_hook)
+        return lambda x: original(x)
+    monkeypatch.setattr(refine, "_bounded_mlp_forward", bounded)
+    manager = refine.RefinementInjection(selected, [block])
+    manager.inject()
+    try:
+        block(torch.ones(2, 8))
+        assert calls == [selected[0]]
+        original = block.mlp.fc1.forward
+        block.mlp.fc1.forward = lambda x: original(x) + 1
+        block(torch.ones(2, 8))
+        assert calls == [selected[0]]
+    finally:
+        manager.eject()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA INT8 kernels")
+def test_refinement_real_quantized_fused_adapter_effect(monkeypatch):
+    import comfy.ops
+    from comfy.quant_ops import QuantizedTensor
+    from comfy.weight_adapter.lora import LoRAAdapter
+    from vts_h3_ic_adapters import _fused_mlp_chunk
+    from vts_refine_lora import RefinementInjection, _RefineDelta, optimized_hooks
+
+    torch.manual_seed(401)
+    device = torch.device("cuda")
+    mlp = nn.Module()
+    mlp.fc1 = nn.Linear(256, 512, bias=False, device=device, dtype=torch.bfloat16)
+    layer = comfy.ops.mixed_precision_ops(compute_dtype=torch.bfloat16).Linear(256, 32, bias=False, device=device)
+    weight = torch.randn(32, 256, device=device, dtype=torch.bfloat16) * .05
+    layer.weight = nn.Parameter(QuantizedTensor.from_float(weight, "TensorWiseINT8Layout"), requires_grad=False)
+    layer.quant_format = "int8_tensorwise"
+    layer.layout_type = layer.weight._layout_cls
+    mlp.fc2 = layer
+    x = torch.randn(8, 256, device=device, dtype=torch.bfloat16) * .5
+    up, down = torch.randn(32, 4) * .1, torch.randn(4, 256) * .1
+    monkeypatch.setattr(stage.comfy.model_management, "get_torch_device", lambda: device)
+    def new_hook():
+        return stage._StageHook(layer, LoRAAdapter(set(), (up, down, 2.0, None, None, None)), .7, None, [0], True)
+    def forward():
+        return comfy.ops.linear_input_act(layer, mlp.fc1(x), "swiglu")
+    base_fused = forward()
+    layer.comfy_force_forward = True
+    base_unfused = forward()
+    layer.comfy_force_forward = False
+    old = new_hook()
+    old.inject()
+    try:
+        expected = forward()
+    finally:
+        old.eject()
+    selected = optimized_hooks([new_hook()], stage._StageHook)
+    assert isinstance(selected[0], _RefineDelta)
+    manager = RefinementInjection(selected, [])
+    manager.inject()
+    calls = []
+    original = comfy.ops._try_quantized_linear_input_act
+    def observe(*args, **kwargs):
+        result = original(*args, **kwargs)
+        calls.append(result is not NotImplemented)
+        return result
+    monkeypatch.setattr(comfy.ops, "_try_quantized_linear_input_act", observe)
+    try:
+        output = _fused_mlp_chunk(mlp, x, selected[0])
+        assert calls == [True] and output is not NotImplemented
+        effect = expected.float() - base_unfused.float()
+        actual_effect = output.float() - base_fused.float()
+        assert effect.abs().max().item() > .0001
+        assert (actual_effect - effect).norm().item() / effect.norm().item() <= .2
+        torch.testing.assert_close(output, expected, rtol=.06, atol=.02)
+    finally:
+        manager.eject()
+    assert selected[0]._cached_factors is None
+
+
+def test_refinement_aliased_adapter_uses_native_wrappers():
+    from comfy.weight_adapter.lora import LoRAAdapter
+    from vts_refine_lora import optimized_hooks
+    layer = nn.Linear(8, 3)
+    adapter = LoRAAdapter(set(), (torch.ones(3, 2), torch.ones(2, 8), None, None, None, None))
+    hooks = [stage._StageHook(layer, adapter, strength, None, [0], True) for strength in (0.5, 1.0)]
+    assert optimized_hooks(hooks, stage._StageHook) == hooks
+
+
+def test_refinement_sampler_cleanup_after_partial_injection(setup, monkeypatch):
+    from comfy.weight_adapter.lora import LoRAAdapter
+    table, _ = setup
+    model = Model(table)
+    weights = (torch.ones(3, 2), torch.ones(2, 8), None, None, None, None)
+    adapter = LoRAAdapter(set(), weights)
+    monkeypatch.setattr(stage.comfy.lora, "load_lora", lambda *args: {
+        "diffusion_model.blocks.0.adaln_proj.linear.weight": adapter})
+    patched, _ = stage.prepare_stage_loras(model, [("normal", 0.5, 0)])
+    linear = model.model.diffusion_model.blocks[0].adaln_proj.linear
+    original = linear.forward
+    with pytest.raises(RuntimeError, match="cancelled"):
+        sample(patched, lambda: (_ for _ in ()).throw(RuntimeError("cancelled")))
+    assert linear.forward == original and linear.comfy_force_forward is False
+    assert adapter.weights is weights
+
+
+def test_refinement_partial_injection_restores_prior_hooks(monkeypatch):
+    from comfy.weight_adapter.lora import LoRAAdapter
+    from vts_refine_lora import RefinementInjection, optimized_hooks
+    first, second = nn.Linear(8, 3), nn.Linear(8, 3)
+    weights = (torch.ones(3, 2), torch.ones(2, 8), None, None, None, None)
+    hooks = [stage._StageHook(layer, LoRAAdapter(set(), weights), 1, None, [0], True)
+             for layer in (first, second)]
+    chosen = optimized_hooks(hooks, stage._StageHook)
+    original = first.forward
+    def fail():
+        raise RuntimeError("injection failed")
+    monkeypatch.setattr(chosen[1], "inject", fail)
+    manager = RefinementInjection(chosen, [])
+    with pytest.raises(RuntimeError, match="injection failed"):
+        manager.inject()
+    assert first.forward == original and first.comfy_force_forward is False
+    assert all(hook._cached_factors is None and not hook._scope for hook in chosen)
+
+
+def test_refinement_real_mixed_precision_linear_eligible_and_fused_dispatch(monkeypatch):
+    from contextlib import contextmanager
+    import comfy.ops
+    import comfy.quant_ops
+    from comfy.weight_adapter.lora import LoRAAdapter
+    from vts_h3_ic_adapters import _fused_mlp_chunk
+    from vts_refine_lora import RefinementInjection, _RefineDelta, optimized_hooks
+
+    mlp = nn.Module()
+    mlp.fc1 = nn.Linear(4, 8, bias=False)
+    layer = comfy.ops.mixed_precision_ops(compute_dtype=torch.float32).Linear(4, 3, bias=False)
+    layer.weight = nn.Parameter(torch.full((3, 4), .2), requires_grad=False)
+    mlp.fc2 = layer
+    assert isinstance(layer, comfy.ops.MixedPrecisionOp) and not isinstance(layer, nn.Linear)
+    down, up = torch.full((2, 4), .3), torch.full((3, 2), .4)
+    hook = stage._StageHook(layer, LoRAAdapter(set(), (up, down, 2.0, None, None, None)), .5, None, [0], True)
+    selected = optimized_hooks([hook], stage._StageHook)
+    assert isinstance(selected[0], _RefineDelta)
+    calls = []
+    @contextmanager
+    def cast(*args, **kwargs):
+        yield layer.weight, None
+    def fused(hidden, weight, bias, *args):
+        calls.append(True)
+        return torch.nn.functional.linear(comfy.ops._eager_input_act(hidden, "swiglu"), weight, bias)
+    monkeypatch.setattr(comfy.quant_ops, "QuantizedTensor", torch.Tensor)
+    monkeypatch.setattr(comfy.model_management, "in_training", False)
+    monkeypatch.setattr(comfy.ops, "run_every_op", lambda: None)
+    monkeypatch.setattr(comfy.ops, "CastBiasWeightContext", cast)
+    monkeypatch.setattr(comfy.ops, "_try_quantized_linear_input_act", fused)
+    x = torch.arange(12, dtype=torch.float32).reshape(3, 4) / 10
+    hidden = mlp.fc1(x)
+    activated = comfy.ops._eager_input_act(hidden, "swiglu")
+    expected = torch.nn.functional.linear(activated, layer.weight)
+    expected += .5 * torch.nn.functional.linear(torch.nn.functional.linear(activated, down), up)
+    manager = RefinementInjection(selected, [])
+    manager.inject()
+    try:
+        actual = _fused_mlp_chunk(mlp, x, selected[0])
+        assert calls == [True]
+        torch.testing.assert_close(actual, expected)
+    finally:
+        manager.eject()
