@@ -10,6 +10,7 @@ import torch.nn.functional as F
 
 import comfy.lora
 import comfy.lora_convert
+import comfy.model_management
 import comfy.patcher_extension
 import comfy.utils
 from comfy.weight_adapter.base import WeightAdapterBase
@@ -17,9 +18,39 @@ from comfy.weight_adapter.bypass import BypassForwardHook
 import folder_paths
 
 
-class _StageHook(BypassForwardHook):
-    def __init__(self, module, adapter, strength, stage, state):
+class _DraftResidency:
+    def _draft_init(self, enabled):
+        self._draft = enabled
+        self._has_weights = hasattr(self.adapter, "weights")
+        self._cpu_weights = self.adapter.weights if enabled and self._has_weights else None
+
+    def _move_adapter_weights_to_device(self, device, dtype=None):
+        if self._draft and self.stage is not None and self.state[0] != self.stage:
+            return
+        return super()._move_adapter_weights_to_device(device, dtype)
+
+    def acquire(self):
+        device = comfy.model_management.get_torch_device()
+        dtype = self.module.weight.dtype if getattr(self.module, "weight", None) is not None else None
+        if dtype not in (torch.float32, torch.float16, torch.bfloat16):
+            dtype = None
+        self._move_adapter_weights_to_device(device, dtype)
+
+    def deactivate(self):
+        if self._draft and self._has_weights:
+            self.adapter.weights = self._cpu_weights
+
+    def eject(self):
+        try:
+            super().eject()
+        finally:
+            self.deactivate()
+
+
+class _StageHook(_DraftResidency, BypassForwardHook):
+    def __init__(self, module, adapter, strength, stage, state, draft=False):
         super().__init__(module, adapter, multiplier=strength)
+        self._draft_init(draft)
         self.stage = stage
         self.state = state
 
@@ -38,9 +69,10 @@ class _CurveAdapter:
         self.weights = (weight,)
 
 
-class _CurveHook(BypassForwardHook):
-    def __init__(self, module, weight, strength, stage, state, time_state=None):
+class _CurveHook(_DraftResidency, BypassForwardHook):
+    def __init__(self, module, weight, strength, stage, state, time_state=None, draft=False):
         super().__init__(module, _CurveAdapter(weight), multiplier=strength)
+        self._draft_init(draft)
         self.stage, self.state = stage, state
         self.time_state = time_state
 
@@ -60,7 +92,8 @@ class _CurveHook(BypassForwardHook):
         try:
             super().eject()
         finally:
-            self.adapter.weights = tuple(w.to("cpu") for w in self.adapter.weights)
+            if not self._draft:
+                self.adapter.weights = tuple(w.to("cpu") for w in self.adapter.weights)
 
 
 class _CurveTimeHook:
@@ -124,7 +157,7 @@ def _reference_table(name):
     raise ValueError(f"Sharp curve {name!r} needs the verified reference AdaLN table from configured checkpoint {filename!r}")
 
 
-def _prepare_curves(model, tensors, name, strength, stage, state):
+def _prepare_curves(model, tensors, name, strength, stage, state, draft=False):
     if not math.isfinite(strength):
         raise ValueError(f"Sharp curve {name!r} requires a finite strength")
     pairs = {}
@@ -174,13 +207,56 @@ def _prepare_curves(model, tensors, name, strength, stage, state):
     for module, a, b in validated:
         # Collapse the factors on CPU: the result is only output-width by eight.
         weight = b.to(device="cpu", dtype=torch.float32) @ a.to(device="cpu", dtype=torch.float32)
-        hooks.append(_CurveHook(module, weight, strength, stage, state, time_state))
+        hooks.append(_CurveHook(module, weight, strength, stage, state, time_state, draft))
     logging.info("[VTS] Loaded Sharp curve %s: %d branches, strength %g", name, len(validated), strength)
     return hooks
 
 
 def _normalize_stack(stack):
     return tuple((name, strength) for name, strength, _clip_strength in (stack or ()) if name and strength)
+
+
+def _materialize_draft_tensors(tensors):
+    # File-backed safetensors must be faulted into ordinary RAM before sampling.
+    materialized = {}
+    for key, value in tensors.items():
+        if isinstance(value, torch.Tensor):
+            copied = value.detach().to(device="cpu", copy=True)
+            source = getattr(value.untyped_storage(), "_comfy_source_path", None)
+            if source is not None:
+                copied.untyped_storage()._comfy_source_path = source
+            materialized[key] = copied
+        else:
+            materialized[key] = value
+    return materialized
+
+
+def _shared_weights(source, target):
+    """Rebind identical occurrences without substituting adapter metadata."""
+    if type(source) is not type(target) or source.module is not target.module:
+        return None
+    if type(source.adapter) is not type(target.adapter) or not source._has_weights or not target._has_weights:
+        return None
+    old, new, resident = source._cpu_weights, target._cpu_weights, source.adapter.weights
+    if isinstance(old, torch.Tensor) and isinstance(new, torch.Tensor) and isinstance(resident, torch.Tensor):
+        if old.device.type == "cpu" and new.device.type == "cpu" and old.shape == new.shape and old.dtype == new.dtype:
+            return resident
+        return None
+    if not isinstance(old, (tuple, list)) or type(old) is not type(new) or type(old) is not type(resident):
+        return None
+    if len(old) != len(new) or len(old) != len(resident):
+        return None
+    rebound = []
+    for a, b, value in zip(old, new, resident):
+        if isinstance(a, torch.Tensor) and isinstance(b, torch.Tensor) and isinstance(value, torch.Tensor):
+            if a.device.type != "cpu" or b.device.type != "cpu" or a.shape != b.shape or a.dtype != b.dtype:
+                return None
+            rebound.append(value)
+        elif type(a) in (str, int, float, bool, type(None)) and type(a) is type(b) and a == b:
+            rebound.append(b)
+        else:
+            return None
+    return tuple(rebound) if isinstance(new, tuple) else rebound
 
 
 def prepare_stage_loras(model, first_stack, second_stack=None, *, switch_stages=False):
@@ -198,42 +274,85 @@ def prepare_stage_loras(model, first_stack, second_stack=None, *, switch_stages=
     stages = ((0, first), (1, second)) if switching else ((None, first),)
     key_map = comfy.lora.model_lora_keys_unet(model.model, {})
     model_keys = set(model.model.state_dict())
-    hooks = []
+    stage_hooks = {0: [], 1: []}
+    matched = {0: {}, 1: {}}
+    materialized = {}
 
     for stage, stack in stages:
+        index = stage if switching else 0
+        occurrences = {}
         for name, strength in stack:
+            occurrence = occurrences.get(name, 0)
+            occurrences[name] = occurrence + 1
             path = folder_paths.get_full_path_or_raise("loras", name)
-            tensors = comfy.utils.load_torch_file(path, safe_load=True)
+            if switch_stages:
+                if path not in materialized:
+                    materialized[path] = _materialize_draft_tensors(comfy.utils.load_torch_file(path, safe_load=True))
+                tensors = materialized[path]
+            else:
+                tensors = comfy.utils.load_torch_file(path, safe_load=True)
             if any(".curve_A" in key or ".curve_B" in key for key in tensors):
-                hooks.extend(_prepare_curves(model, tensors, name, strength, stage, state))
-                continue
-            lora = comfy.lora_convert.convert_lora(tensors)
-            patches = comfy.lora.load_lora(lora, key_map)
-            if not patches:
-                raise ValueError(f"LoRA {name!r} has no applicable model adapters")
-            for key, adapter in patches.items():
-                if not isinstance(adapter, WeightAdapterBase):
-                    raise ValueError(f"LoRA {name!r} has unsupported non-adapter patch {key!r}; stage bypass cannot apply it")
-                if not isinstance(key, str) or not key.endswith(".weight"):
-                    raise ValueError(f"LoRA {name!r} has unsupported sliced or non-weight target {key!r}")
-                if key not in model_keys:
-                    raise ValueError(f"LoRA {name!r} targets missing model weight {key!r}")
-                try:
-                    module = model.model.get_submodule(key[:-7])
-                except AttributeError as exc:
-                    raise ValueError(f"LoRA {name!r} targets missing model module {key[:-7]!r}") from exc
-                hooks.append(_StageHook(module, adapter, strength, stage, state))
+                prepared = _prepare_curves(model, tensors, name, strength, stage, state, switch_stages)
+            else:
+                # Some native conversions rename keys in place; keep the cached
+                # materialized tensors reusable for another stack occurrence.
+                lora = comfy.lora_convert.convert_lora(dict(tensors) if switch_stages else tensors)
+                patches = comfy.lora.load_lora(lora, key_map)
+                if not patches:
+                    raise ValueError(f"LoRA {name!r} has no applicable model adapters")
+                prepared = []
+                for key, adapter in patches.items():
+                    if not isinstance(adapter, WeightAdapterBase):
+                        raise ValueError(f"LoRA {name!r} has unsupported non-adapter patch {key!r}; stage bypass cannot apply it")
+                    if not isinstance(key, str) or not key.endswith(".weight"):
+                        raise ValueError(f"LoRA {name!r} has unsupported sliced or non-weight target {key!r}")
+                    if key not in model_keys:
+                        raise ValueError(f"LoRA {name!r} targets missing model weight {key!r}")
+                    try:
+                        module = model.model.get_submodule(key[:-7])
+                    except AttributeError as exc:
+                        raise ValueError(f"LoRA {name!r} targets missing model module {key[:-7]!r}") from exc
+                    prepared.append(_StageHook(module, adapter, strength, stage, state, switch_stages))
+            stage_hooks[index].extend(prepared)
+            # Match per target and occurrence, independently of stack order.
+            target_counts = {}
+            for hook in prepared:
+                if not isinstance(hook, _DraftResidency):
+                    continue
+                target = (type(hook), id(hook.module))
+                number = target_counts.get(target, 0)
+                target_counts[target] = number + 1
+                matched[index][(name, occurrence, target, number)] = hook
+
+    injected = []
+    running = [False]
+
+    def eject_active():
+        error = None
+        while injected:
+            hook = injected.pop()
+            try:
+                hook.eject()
+            except BaseException as exc:
+                if error is None:
+                    error = exc
+        if error is not None:
+            raise error
 
     def sample_with_loras(executor, *args, **kwargs):
-        injected = []
         try:
-            for hook in hooks:
+            running[0] = True
+            # Both wrapper stacks remain installed, matching the original force
+            # flags, nesting order, and curve time-capture behavior.
+            for hook in stage_hooks[0] + stage_hooks[1]:
                 injected.append(hook)
                 hook.inject()
             return executor(*args, **kwargs)
         finally:
-            for hook in reversed(injected):
-                hook.eject()
+            try:
+                eject_active()
+            finally:
+                running[0] = False
 
     patched_model = model.clone()
     comfy.patcher_extension.add_wrapper_with_key(
@@ -250,6 +369,34 @@ def prepare_stage_loras(model, first_stack, second_stack=None, *, switch_stages=
     def set_stage(index):
         if index not in (0, 1):
             raise ValueError(f"Invalid LoRA stage {index!r}; expected 0 or 1")
-        state[0] = index
+        if index == state[0]:
+            return
+        if not running[0]:
+            state[0] = index
+            return
+        retained = {}
+        try:
+            for key, source in matched[state[0]].items():
+                target = matched[index].get(key)
+                if target is not None:
+                    weights = _shared_weights(source, target)
+                    if weights is not None:
+                        retained[target] = weights
+            # Release inactive factors before uploading the next stage, while
+            # preserving the original wrappers and module force flags.
+            for hook in stage_hooks[state[0]]:
+                if isinstance(hook, _DraftResidency):
+                    hook.deactivate()
+            state[0] = index
+            for hook in stage_hooks[index]:
+                if isinstance(hook, _DraftResidency):
+                    if hook in retained:
+                        hook.adapter.weights = retained[hook]
+                    hook.acquire()
+        except BaseException:
+            eject_active()
+            raise
+        finally:
+            retained.clear()
 
     return patched_model, set_stage
