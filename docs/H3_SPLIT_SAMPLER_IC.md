@@ -16,8 +16,8 @@ Set upscale_and_refine to true and also connect:
 - clip: the H3 Qwen text/vision encoder used for the reference prompt.
 - video_vae: the H3 video VAE used to decode the draft into IC reference frames.
 - upscale_model: the learned H3 latent upscaler.
-- silence_path: the official silent-audio latent file path.
-- ic_lora and lms_lora: the IC and LMS adapters in a configured ComfyUI LoRA directory.
+- silence_path: select the official silent-audio latent from its dropdown.
+- ic_lora and lms_lora: select the IC and LMS adapters from their dropdowns.
 - hyperflow_lora, timestep_cache, and usually timestep_source when Published recipe — HyperFlow is selected.
 
 The optional audio_vae is used only if the official silent latent is shorter than the audio latent being refined. The official asset is BF16 audio_latents with shape [2, 32, 207]; the node converts that layout for native H3 and truncates it to the draft duration. Longer silence is encoded through the connected audio VAE. The draft soundtrack is not replaced by this silent conditioning.
@@ -38,16 +38,24 @@ additional_ic_acceleration controls the HyperFlow choice. Published recipe — H
 
 strength_ic=0 disables the IC adapter only. It does not disable HyperFlow or LMS. strength_lms=0 disables LMS. The LMS AdaLN curve weights use their own canonical reference coordinates; the node looks for a compatible stock Ref2VA basis automatically. canonical_basis_path can point to a different finite [grid, 8] adaln_t_table when using a compatible LMS fine-tune. There is no approved-model hash list; choose a table that matches the adapter's coordinates.
 
-## Required model files
+## Registered model selections
 
-Use individual files from the official model repositories; do not download a whole repository just to install these assets. Save the IC adapters under a directory included in ComfyUI's configured loras paths, and the silent latent anywhere readable by the ComfyUI process.
+The file dropdowns list files and folders relative to registered ComfyUI model folders. LoRAs can be stored in any configured loras folder, including external model roots. The auxiliary IC assets use these locations under models:
 
-| File | Destination / input | Download |
+- models/h3_ic/silence/  — silent-audio latent; select silence_audio_124f.safetensors.
+- models/h3_ic/reference/  — prepared reference pack or index for generating timestep data; select its filename in timestep_source.
+- models/h3_ic/timesteps/  — prepared cache directories; select the directory name in timestep_cache.
+
+The dropdown defaults are silence_audio_124f.safetensors for silence_path, default for timestep_cache when that cache folder exists, Auto for timestep_source, and Auto for canonical_basis_path. The IC, HyperFlow and LMS adapter dropdowns default to their official files when available; otherwise their value is None. Auto for timestep_source uses a matching prepared cache and needs no reference pack when that cache is complete. Select a reference pack to prepare or refresh cache data. Keep the source pack while preparing; it can be removed after the cache is complete. Built-in schedules can be prepared together with --schedule both. Custom sigma schedules need a cache prepared for the exact sigma values.
+
+Use individual files from the official model repositories; do not download a whole repository just to install these assets.
+
+| File | Destination / dropdown value | Download |
 |---|---|---|
-| open_h3_regenerate_2k_ic_lora.safetensors | configured loras path; select as ic_lora | [Official IC LoRA](https://huggingface.co/Efficient-Large-Model/Open-H3-Regenerate-2K-IC/resolve/54a7104b204fb46486cf85c2f600942118186d57/lora/open_h3_regenerate_2k_ic_lora.safetensors) |
-| minimax_h3_hyperflow_8step_v1.0.safetensors | configured loras path; select as hyperflow_lora | [Official HyperFlow LoRA](https://huggingface.co/Efficient-Large-Model/Open-H3-Regenerate-2K-IC/resolve/54a7104b204fb46486cf85c2f600942118186d57/lora/minimax_h3_hyperflow_8step_v1.0.safetensors) |
-| minimax_h3_lms_v1.0_r64.safetensors | configured loras path; select as lms_lora | [Official LMS LoRA](https://huggingface.co/Efficient-Large-Model/Open-H3-Regenerate-2K-IC/resolve/54a7104b204fb46486cf85c2f600942118186d57/lora/minimax_h3_lms_v1.0_r64.safetensors) |
-| silence_audio_124f.safetensors | any readable path; set silence_path | [Official silence latent](https://huggingface.co/Efficient-Large-Model/Open-H3-Regenerate-2K-IC/resolve/54a7104b204fb46486cf85c2f600942118186d57/assets/silence_audio_124f.safetensors) |
+| open_h3_regenerate_2k_ic_lora.safetensors | download to a configured loras folder; choose the file by name as ic_lora | [Official IC LoRA](https://huggingface.co/Efficient-Large-Model/Open-H3-Regenerate-2K-IC/resolve/54a7104b204fb46486cf85c2f600942118186d57/lora/open_h3_regenerate_2k_ic_lora.safetensors) |
+| minimax_h3_hyperflow_8step_v1.0.safetensors | download to a configured loras folder; choose the file by name as hyperflow_lora | [Official HyperFlow LoRA](https://huggingface.co/Efficient-Large-Model/Open-H3-Regenerate-2K-IC/resolve/54a7104b204fb46486cf85c2f600942118186d57/lora/minimax_h3_hyperflow_8step_v1.0.safetensors) |
+| minimax_h3_lms_v1.0_r64.safetensors | download to a configured loras folder; choose the file by name as lms_lora | [Official LMS LoRA](https://huggingface.co/Efficient-Large-Model/Open-H3-Regenerate-2K-IC/resolve/54a7104b204fb46486cf85c2f600942118186d57/lora/minimax_h3_lms_v1.0_r64.safetensors) |
+| silence_audio_124f.safetensors | models/h3_ic/silence/; select silence_audio_124f.safetensors | [Official silence latent](https://huggingface.co/Efficient-Large-Model/Open-H3-Regenerate-2K-IC/resolve/54a7104b204fb46486cf85c2f600942118186d57/assets/silence_audio_124f.safetensors) |
 
 The incoming model, Qwen text encoder, H3 video VAE, learned latent upscaler and (for longer silence) H3 audio VAE are existing workflow assets. They are not loaded a second time by this node. Example upstream sources are the [Comfy-Org MiniMax-H3 files](https://huggingface.co/Comfy-Org/MiniMax-H3/tree/main) and the [H3 latent upscaler repository](https://huggingface.co/LBH-123-AI/Minimax_h3_latent_Upscaler).
 
@@ -55,13 +63,13 @@ The incoming model, Qwen text encoder, H3 video VAE, learned latent upscaler and
 
 The published HyperFlow recipe needs projected timestep data from the original reference transformer. The native pruned INT8 model is not that source. Use the preparation CLI once per HyperFlow/sigma schedule, from the ComfyUI root and with ComfyUI's Python environment:
 
-    python custom_nodes/ComfyUI-vts-nodes/scripts/prepare_h3_ic_time.py --hyperflow /path/to/minimax_h3_hyperflow_8step_v1.0.safetensors --source /path/to/prepared-reference.safetensors --cache-dir /path/to/h3-ic-time-cache --schedule both --fetch-reference
+    python custom_nodes/ComfyUI-vts-nodes/scripts/prepare_h3_ic_time.py --hyperflow models/loras/minimax-h3/minimax_h3_hyperflow_8step_v1.0.safetensors --source models/h3_ic/reference/h3-ic-reference.safetensors --cache-dir models/h3_ic/timesteps/default --schedule both --fetch-reference
 
 --fetch-reference explicitly fetches selected reference tensors by validated HTTP byte ranges (about 26 GB of transfer). It writes a compact prepared reference pack at the --source path, not a full model. Keep the prepared pack during preparation and retain the timestep cache for inference. Once a complete cache exists, the original reference pack can be moved or deleted; inference can use the matching cache without the source. For cache-only CLI preparation, pass an empty source value (--source "").
 
 --schedule both prepares the built-in up3 and up4 caches. Use --schedule custom --custom-sigmas '[1.0, 0.8, 0.4, 0.0]' (or a JSON/safetensors file) to prepare a custom schedule. Custom cache identity includes the exact evaluated sigma values and adapter/reference content; prepare a new cache when either changes. The custom sigma input used by the node must match the cache schedule. No timestep source or cache is needed in the no-additional-HyperFlow mode.
 
-A source pack is approximately 26 GB, and the generated projection cache also needs disk space. Keep the cache directory intact. The program reports the actual tensor-processing progress and cache hit status. It does not download automatically from the node or silently approximate missing data.
+A source pack is approximately 26 GB, and the generated projection cache also needs disk space. Keep cache output under a directory in models/h3_ic/timesteps/ and keep the cache directory intact. The program reports the actual tensor-processing progress and cache hit status. It does not download automatically from the node or silently approximate missing data.
 
 ## Limits and troubleshooting
 
@@ -69,9 +77,9 @@ A source pack is approximately 26 GB, and the generated projection cache also ne
 - The public IC recipe was designed around a 124-frame reference. Longer clips are attempted in full and produce a warning; the node does not truncate the context. Longer-context quality and memory use are not established.
 - The supplied silence latent covers up to 207 audio latent steps. Longer clips need a connected audio VAE to encode more silence.
 - IC, HyperFlow and LMS are separate adapters. Setting one strength to zero affects only that adapter, subject to the HyperFlow mode choice above.
-- Without the required IC assets or HyperFlow cache, enabled refinement fails with a clear error. There is no fake fallback. Disable upscale_and_refine to run only the unchanged two-stage draft path.
+- Without the required IC assets or a matching HyperFlow cache, enabled refinement fails with a clear error. There is no fake fallback. Disable upscale_and_refine to run only the unchanged two-stage draft path.
 - The node executes the draft and refinement together. Changing its IC inputs or settings reruns the draft on the next execution.
-- Synthetic CPU integration validates native sampling, adapter application and restoration behavior. Natural video quality with the user's full production weights and clips has not yet been validated.
+- Synthetic CPU integration validates native sampling, adapter application and restoration behavior. Natural video quality with production weights and clips has not been validated.
 
 ## Example
 

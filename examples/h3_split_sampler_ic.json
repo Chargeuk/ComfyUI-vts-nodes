@@ -32,19 +32,19 @@
       "upscale_model": ["<MiniMax H3 latent upscaler loader node id>", 0],
       "upscale_width": 2560,
       "upscale_height": 1440,
-      "ic_lora": "open_h3_refiner/Open-H3-Regenerate-2K-IC/lora/open_h3_regenerate_2k_ic_lora.safetensors",
-      "hyperflow_lora": "open_h3_refiner/Open-H3-Regenerate-2K-IC/lora/minimax_h3_hyperflow_8step_v1.0.safetensors",
-      "lms_lora": "open_h3_refiner/Open-H3-Regenerate-2K-IC/lora/minimax_h3_lms_v1.0_r64.safetensors",
+      "ic_lora": "minimax-h3/open_h3_regenerate_2k_ic_lora.safetensors",
+      "hyperflow_lora": "minimax-h3/minimax_h3_hyperflow_8step_v1.0.safetensors",
+      "lms_lora": "minimax-h3/minimax_h3_lms_v1.0_r64.safetensors",
       "strength_ic": 1.0,
       "strength_lms": 1.0,
       "additional_ic_acceleration": "Published recipe — HyperFlow",
       "refinement_sigma_schedule": "Built-in IC — 3 steps",
       "refine_seed": -1,
       "refine_prompt": "",
-      "silence_path": "/absolute/path/to/silence_audio_124f.safetensors",
-      "timestep_source": "",
-      "timestep_cache": "/absolute/path/to/h3-ic-time-cache",
-      "canonical_basis_path": ""
+      "silence_path": "silence_audio_124f.safetensors",
+      "timestep_source": "Auto",
+      "timestep_cache": "default",
+      "canonical_basis_path": "Auto"
     }
   }
 }

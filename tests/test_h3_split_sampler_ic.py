@@ -1,6 +1,7 @@
 """CPU fixture coverage for the combined H3 IC node and its temporary hooks."""
 
 import importlib.util
+import os
 from pathlib import Path
 import sys
 from types import SimpleNamespace
@@ -122,7 +123,7 @@ def test_preflight_missing_required_asset_stops_before_first_pass(monkeypatch, t
     monkeypatch.setattr(runtime, "_path", lambda name: str(tmp_path / name))
     args.update(upscale_and_refine=True, clip=object(), video_vae=object(), upscale_model=object(),
                 ic_lora="ic", lms_lora="lms", silence_path=str(tmp_path / "missing.safetensors"))
-    with pytest.raises(ValueError, match="silent-audio"):
+    with pytest.raises(ValueError, match="registered"):
         node.VTSMiniMaxH3SplitSamplerIC().sample(**args)
 
 
@@ -133,6 +134,9 @@ def test_preflight_missing_ic_stops_before_first_pass(monkeypatch, tmp_path):
     def missing(name):
         raise FileNotFoundError(f"Missing adapter {name}")
     monkeypatch.setattr(runtime, "_path", missing)
+    node.ic_paths.register_paths()
+    monkeypatch.setitem(node.ic_paths.folder_paths.folder_names_and_paths, node.ic_paths.SILENCE, ([str(tmp_path)], {".safetensors"}))
+    (tmp_path / "silence").touch()
     args.update(upscale_and_refine=True, clip=object(), video_vae=object(), upscale_model=object(),
                 ic_lora="missing-ic", lms_lora="lms", silence_path=str(tmp_path / "silence"))
     with pytest.raises(FileNotFoundError, match="missing-ic"):
@@ -243,7 +247,7 @@ def test_automatic_registered_canonical_basis(tmp_path, monkeypatch):
     save_file({"diffusion_model.adaln_t_table": basis}, str(path))
     monkeypatch.setattr(runtime, "_CANONICAL_TABLE_SHA256", hashlib.sha256(basis.numpy().tobytes()).hexdigest())
     monkeypatch.setattr(runtime.folder_paths, "get_filename_list", lambda kind: [path.name])
-    monkeypatch.setattr(runtime.folder_paths, "get_full_path_or_raise", lambda kind, name: str(path))
+    monkeypatch.setitem(runtime.folder_paths.folder_names_and_paths, "diffusion_models", ([str(tmp_path)], {".safetensors"}))
     torch.testing.assert_close(runtime._basis_table(""), basis)
 
 
@@ -387,3 +391,152 @@ def test_native_adaln_projection_handles_virtual_rows():
     values = projection(torch.ones(4, 1))
     assert len(values) == 6
     assert all(item.shape == (12, 1) for item in values)
+
+
+@pytest.fixture
+def ic_model_roots(tmp_path, monkeypatch):
+    paths = node.ic_paths
+    folder_paths = paths.folder_paths
+    monkeypatch.setattr(folder_paths, "models_dir", str(tmp_path / "models"))
+    monkeypatch.setattr(folder_paths, "filename_list_cache", {})
+    roots = {}
+    for category in (paths.SILENCE, paths.REFERENCE, paths.TIMESTEPS, "loras", "diffusion_models", "checkpoints"):
+        root = tmp_path / "external" / category
+        root.mkdir(parents=True)
+        roots[category] = root
+        monkeypatch.setitem(folder_paths.folder_names_and_paths, category, ([str(root)], {".safetensors", ".json"}))
+    return roots
+
+
+def test_ic_dropdown_defaults_and_dynamic_registered_roots(ic_model_roots):
+    paths = node.ic_paths
+    roots = ic_model_roots
+    names = ["open_h3_regenerate_2k_ic_lora.safetensors", "minimax_h3_hyperflow_8step_v1.0.safetensors",
+             "minimax_h3_lms_v1.0_r64.safetensors"]
+    (roots["loras"] / "minimax-h3").mkdir()
+    for name in names:
+        (roots["loras"] / "minimax-h3" / name).touch()
+    (roots[paths.SILENCE] / "silence_audio_124f.safetensors").touch()
+    (roots[paths.REFERENCE] / "h3-ic-reference.safetensors").touch()
+    (roots[paths.TIMESTEPS] / "default").mkdir()
+    (roots["checkpoints"] / "basis.safetensors").touch()
+    options = node.VTSMiniMaxH3SplitSamplerIC.INPUT_TYPES()["optional"]
+    for field, name in zip(("ic_lora", "hyperflow_lora", "lms_lora"), names):
+        assert options[field][1]["default"] == "minimax-h3/" + name
+    assert options["silence_path"][1]["default"] == "silence_audio_124f.safetensors"
+    assert options["timestep_source"][1]["default"] == paths.AUTO
+    assert "h3-ic-reference.safetensors" in options["timestep_source"][0]
+    assert options["timestep_cache"][1]["default"] == "default"
+    assert "checkpoints/basis.safetensors" in options["canonical_basis_path"][0]
+    for field in ("ic_lora", "silence_path", "timestep_source", "timestep_cache", "canonical_basis_path"):
+        assert all(not os.path.isabs(value) for value in options[field][0])
+    (roots[paths.SILENCE] / "new.safetensors").touch()
+    assert "new.safetensors" in paths.file_options(paths.SILENCE)
+
+
+def test_ic_missing_assets_and_registered_external_resolution(ic_model_roots):
+    paths = node.ic_paths
+    roots = ic_model_roots
+    paths.register_paths()
+    assert paths.file_options(paths.SILENCE) == []
+    assert paths.directory_options(paths.TIMESTEPS) == []
+    with pytest.raises(ValueError):
+        paths.resolve_file(paths.SILENCE, "missing.safetensors")
+    with pytest.raises(ValueError):
+        paths.resolve_directory(paths.TIMESTEPS, "missing")
+    file = roots[paths.SILENCE] / "sound.safetensors"
+    file.touch()
+    directory = roots[paths.TIMESTEPS] / "cache"
+    directory.mkdir()
+    assert paths.resolve_file(paths.SILENCE, "sound.safetensors") == str(file)
+    assert paths.resolve_file(paths.SILENCE, str(file), legacy_absolute=True) == str(file)
+    assert paths.resolve_directory(paths.TIMESTEPS, "cache") == str(directory)
+
+
+@pytest.mark.parametrize("bad", ["../escape.safetensors", "/etc/passwd", "C:/escape.safetensors", "nested/../../escape", "nested\\escape"])
+def test_ic_rejects_untrusted_selections(ic_model_roots, bad):
+    paths = node.ic_paths
+    paths.register_paths()
+    with pytest.raises(ValueError):
+        paths.resolve_file(paths.SILENCE, bad)
+    with pytest.raises(ValueError):
+        paths.resolve_directory(paths.TIMESTEPS, bad)
+    with pytest.raises(ValueError):
+        runtime._path(bad)
+    with pytest.raises(ValueError):
+        paths.resolve_basis("diffusion_models/" + bad)
+
+
+def test_ic_rejects_symlink_escape(ic_model_roots, tmp_path):
+    paths = node.ic_paths
+    paths.register_paths()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "asset.safetensors").touch()
+    (ic_model_roots[paths.SILENCE] / "escape.safetensors").symlink_to(outside / "asset.safetensors")
+    (ic_model_roots[paths.TIMESTEPS] / "escape").symlink_to(outside, target_is_directory=True)
+    with pytest.raises(ValueError):
+        paths.resolve_file(paths.SILENCE, "escape.safetensors")
+    with pytest.raises(ValueError):
+        paths.resolve_directory(paths.TIMESTEPS, "escape")
+    assert "escape.safetensors" not in paths.file_options(paths.SILENCE)
+    assert "escape" not in paths.directory_options(paths.TIMESTEPS)
+
+
+def test_ic_disabled_paths_are_ignored(monkeypatch):
+    args = node_args()
+    draft = latent()
+    monkeypatch.setattr(node.VTSMiniMaxH3SplitSampler.sample, "_vts_latent_original", lambda *a, **k: (draft, None))
+    args.update(silence_path="../../bad", timestep_source="../../bad", timestep_cache="../../bad",
+                canonical_basis_path="../../bad", ic_lora="../../bad", hyperflow_lora="../../bad", lms_lora="../../bad")
+    assert node.VTSMiniMaxH3SplitSamplerIC().sample(**args) == (draft, draft)
+
+
+def test_ic_hyperflow_and_lms_disabled_ignore_paths(ic_model_roots, monkeypatch):
+    paths = node.ic_paths
+    silence = ic_model_roots[paths.SILENCE] / "sound.safetensors"
+    silence.touch()
+    args = node_args()
+    draft = latent()
+    monkeypatch.setattr(node.VTSMiniMaxH3SplitSampler.sample, "_vts_latent_original", lambda *a, **k: (draft, None))
+    monkeypatch.setattr(node.MiniMaxH3LatentUpscaleWithModel, "execute", lambda *a: (draft,))
+    monkeypatch.setattr(node, "refine", lambda *a: draft)
+    args.update(upscale_and_refine=True, clip=object(), video_vae=object(), upscale_model=object(),
+                strength_ic=0, strength_lms=0, silence_path="sound.safetensors",
+                additional_ic_acceleration=node._ACCEL[1], timestep_source="../../bad", timestep_cache="../../bad",
+                canonical_basis_path="../../bad", hyperflow_lora="../../bad", lms_lora="../../bad")
+    assert node.VTSMiniMaxH3SplitSamplerIC().sample(**args) == (draft, draft)
+
+
+def test_ic_empty_defaults_do_not_require_downloads(ic_model_roots):
+    options = node.VTSMiniMaxH3SplitSamplerIC.INPUT_TYPES()["optional"]
+    for field in ("ic_lora", "hyperflow_lora", "lms_lora", "silence_path", "timestep_cache"):
+        assert options[field][1]["default"] == "None"
+    assert options["timestep_source"][1]["default"] == node.ic_paths.AUTO
+    assert options["canonical_basis_path"][1]["default"] == node.ic_paths.AUTO
+
+
+@pytest.mark.parametrize("source", ["Auto", "h3-ic-reference.safetensors"])
+def test_ic_resolves_cache_and_selected_reference_at_node_boundary(ic_model_roots, monkeypatch, source):
+    paths = node.ic_paths
+    roots = ic_model_roots
+    (roots[paths.SILENCE] / "sound.safetensors").touch()
+    (roots[paths.REFERENCE] / "h3-ic-reference.safetensors").touch()
+    (roots[paths.TIMESTEPS] / "default").mkdir()
+    (roots["checkpoints"] / "basis.safetensors").touch()
+    draft = latent()
+    seen = []
+    monkeypatch.setattr(node, "preflight", lambda *args: seen.append(args))
+    monkeypatch.setattr(node.VTSMiniMaxH3SplitSampler.sample, "_vts_latent_original", lambda *a, **k: (draft, None))
+    monkeypatch.setattr(node.MiniMaxH3LatentUpscaleWithModel, "execute", lambda *a: (draft,))
+    monkeypatch.setattr(node, "refine", lambda *args: seen.append(args) or draft)
+    args = node_args()
+    args.update(upscale_and_refine=True, clip=object(), video_vae=object(), upscale_model=object(),
+                silence_path="sound.safetensors", timestep_source=source, timestep_cache="default",
+                canonical_basis_path="checkpoints/basis.safetensors")
+    node.VTSMiniMaxH3SplitSamplerIC().sample(**args)
+    expected_source = "" if source == "Auto" else str(roots[paths.REFERENCE] / source)
+    assert seen[0][-3:] == (str(roots[paths.SILENCE] / "sound.safetensors"), expected_source,
+                             str(roots[paths.TIMESTEPS] / "default"))
+    assert seen[1][-5:-1] == (str(roots[paths.SILENCE] / "sound.safetensors"), expected_source,
+                              str(roots[paths.TIMESTEPS] / "default"), str(roots["checkpoints"] / "basis.safetensors"))

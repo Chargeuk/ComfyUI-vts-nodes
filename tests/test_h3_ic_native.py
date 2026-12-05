@@ -115,6 +115,9 @@ class TinyVideoVAE:
 def test_real_native_sampling_with_official_silence_and_hyperflow_collision(tmp_path, monkeypatch, preexisting_sampling_patch):
     monkeypatch.setattr(timing, "_BLOCK_COUNT", 2)
     paths = synthetic_assets(tmp_path)
+    node.ic_paths.register_paths()
+    for category in (node.ic_paths.SILENCE, node.ic_paths.REFERENCE, node.ic_paths.TIMESTEPS, "diffusion_models"):
+        monkeypatch.setitem(node.ic_paths.folder_paths.folder_names_and_paths, category, ([str(tmp_path)], {".safetensors"}))
     monkeypatch.setattr(runtime, "_path", lambda name: str(paths[name]))
     monkeypatch.setattr(node.MiniMaxH3LatentUpscaleWithModel, "execute", lambda model, latent, width, height: (latent,))
     model = tiny_h3()

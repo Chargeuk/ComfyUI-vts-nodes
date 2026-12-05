@@ -6,7 +6,6 @@ import sys
 import time
 
 import comfy.samplers
-import folder_paths
 import nodes
 from comfy_extras.nodes_minimax_h3 import MiniMaxH3LatentUpscaleWithModel
 
@@ -19,6 +18,7 @@ if _utils not in sys.path:
 from vts_latent_nodes import disk_latent_node
 from vts_h3_ic import preflight, refine
 from vts_h3_ic_time import select_sigmas
+import vts_h3_ic_paths as ic_paths
 from VTS_H3SplitSampler import VTSMiniMaxH3SplitSampler, _av_samples
 
 
@@ -35,7 +35,11 @@ class VTSMiniMaxH3SplitSamplerIC:
         required = dict(original["required"])
         required["upscale_and_refine"] = ("BOOLEAN", {"default": False,
             "tooltip": "Run learned latent upscale and IC refinement after the two-stage draft."})
-        files = ["None"] + folder_paths.get_filename_list("loras")
+        ic_paths.register_paths()
+        files = ["None"] + ic_paths.file_options("loras")
+        silence = ["None"] + ic_paths.file_options(ic_paths.SILENCE)
+        sources = [ic_paths.AUTO] + ic_paths.file_options(ic_paths.REFERENCE)
+        caches = ["None"] + ic_paths.directory_options(ic_paths.TIMESTEPS)
         optional = {name: original["optional"][name] for name in ("stage_1_lora_stack", "stage_2_lora_stack")}
         optional.update({
             "clip": ("CLIP", {"tooltip": "H3 Qwen vision/text encoder; required for IC refinement."}),
@@ -44,9 +48,9 @@ class VTSMiniMaxH3SplitSamplerIC:
             "upscale_model": ("LATENT_UPSCALE_MODEL", {"tooltip": "Learned H3 latent upscaler; required for IC refinement."}),
             "upscale_width": ("INT", {"default": 2560, "min": 32, "max": nodes.MAX_RESOLUTION, "step": 32}),
             "upscale_height": ("INT", {"default": 1440, "min": 32, "max": nodes.MAX_RESOLUTION, "step": 32}),
-            "ic_lora": (files, {"tooltip": "IC adapter in the configured LoRA directory."}),
-            "hyperflow_lora": (files, {"tooltip": "HyperFlow adapter used only by the published recipe."}),
-            "lms_lora": (files, {"tooltip": "LMS detail adapter in the configured LoRA directory."}),
+            "ic_lora": (files, {"default": ic_paths.preferred(files, "open_h3_regenerate_2k_ic_lora.safetensors", "None"), "tooltip": "IC adapter in the configured LoRA directory."}),
+            "hyperflow_lora": (files, {"default": ic_paths.preferred(files, "minimax_h3_hyperflow_8step_v1.0.safetensors", "None"), "tooltip": "HyperFlow adapter used only by the published recipe."}),
+            "lms_lora": (files, {"default": ic_paths.preferred(files, "minimax_h3_lms_v1.0_r64.safetensors", "None"), "tooltip": "LMS detail adapter in the configured LoRA directory."}),
             "strength_ic": ("FLOAT", {"default": 1.0, "min": -10.0, "max": 10.0, "step": 0.01}),
             "strength_lms": ("FLOAT", {"default": 1.0, "min": -10.0, "max": 10.0, "step": 0.01}),
             "additional_ic_acceleration": (_ACCEL, {"default": _ACCEL[0], "tooltip":
@@ -61,10 +65,10 @@ class VTSMiniMaxH3SplitSamplerIC:
             "refine_sigmas": ("SIGMAS", {"tooltip": "Used only when Custom — SIGMAS input is selected."}),
             "refine_seed": ("INT", {"default": -1, "min": -1, "max": 0xffffffffffffffff}),
             "refine_prompt": ("STRING", {"default": "", "multiline": True, "tooltip": "Optional description added to the IC video enhancement instruction."}),
-            "silence_path": ("STRING", {"default": "", "tooltip": "Path to the official silent-audio latent safetensors file."}),
-            "timestep_source": ("STRING", {"default": "", "tooltip": "Original reference transformer shard directory, index or prepared pack; optional with a matching completed cache."}),
-            "timestep_cache": ("STRING", {"default": "", "tooltip": "Prepared timestep cache directory for the HyperFlow recipe."}),
-            "canonical_basis_path": ("STRING", {"default": "", "tooltip": "Safetensors file containing the canonical H3 AdaLN table used by LMS curve weights."}),
+            "silence_path": (silence, {"default": ic_paths.preferred(silence, "silence_audio_124f.safetensors", "None"), "tooltip": "Official silent-audio latent in the registered H3 IC silence folder."}),
+            "timestep_source": (sources, {"default": ic_paths.AUTO, "tooltip": "Auto uses a matching prepared cache; choose a reference file to prepare a new schedule."}),
+            "timestep_cache": (caches, {"default": "default" if "default" in caches else "None", "tooltip": "Existing directory in the registered H3 IC timesteps folders."}),
+            "canonical_basis_path": (ic_paths.basis_options(), {"default": ic_paths.AUTO, "tooltip": "Auto uses the registered stock Ref2VA basis; select a registered model for a custom basis."}),
         })
         return {"required": required, "optional": optional}
 
@@ -93,6 +97,18 @@ class VTSMiniMaxH3SplitSamplerIC:
             if schedule == "custom":
                 logging.warning("[VTS IC] Custom sigma schedules have unverified IC quality")
             ic_sigmas = select_sigmas(schedule, refine_sigmas if schedule == "custom" else None)
+            ic_paths.register_paths()
+            if silence_path and silence_path != "None":
+                silence_path = ic_paths.resolve_file(ic_paths.SILENCE, silence_path, legacy_absolute=True)
+            else:
+                silence_path = ""
+            if additional_ic_acceleration == _ACCEL[0]:
+                timestep_source = (ic_paths.resolve_file(ic_paths.REFERENCE, timestep_source, legacy_absolute=True)
+                                   if timestep_source and timestep_source != ic_paths.AUTO else "")
+                timestep_cache = (ic_paths.resolve_directory(ic_paths.TIMESTEPS, timestep_cache, legacy_absolute=True)
+                                  if timestep_cache and timestep_cache != "None" else "")
+            if strength_lms:
+                canonical_basis_path = ic_paths.resolve_basis(canonical_basis_path)
             preflight(ic_lora, hyperflow_lora, lms_lora, strength_ic, strength_lms,
                       additional_ic_acceleration, silence_path, timestep_source, timestep_cache)
         logging.info("[VTS IC] Starting two-stage draft sampling; switch after step %d", split_step)

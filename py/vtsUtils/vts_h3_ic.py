@@ -23,6 +23,7 @@ from comfy.ldm.minimax.model import FRAME_PER_TOKEN
 from vts_h3_ic_adapters import diffusers_hooks, native_lora_hooks, run_with_hooks
 from vts_h3_ic_projection import ICProjectionHooks
 from vts_h3_ic_time import prepare_timestep_data, select_sigmas
+from vts_h3_ic_paths import resolve_file
 from vts_stage_lora import _CurveTimeHook
 
 _CURVE = re.compile(r"^(?:transformer\.transformer_blocks\.(\d+)\.adaln_proj\.linear\.curve_([AB])|diffusion_model\.blocks\.(\d+)\.adaln_proj\.linear\.lora_([AB]))\.weight$")
@@ -67,7 +68,7 @@ class _CurveDelta:
 def _path(name):
     if not name or name == "None":
         raise ValueError("IC refinement requires the selected adapter file")
-    return folder_paths.get_full_path_or_raise("loras", name)
+    return resolve_file("loras", name)
 
 
 def preflight(ic_lora, hyperflow_lora, lms_lora, strength_ic, strength_lms, acceleration,
@@ -125,7 +126,7 @@ def _basis_table(basis_path):
             if "ref2va" not in name.lower() or not name.lower().endswith(".safetensors"):
                 continue
             try:
-                candidates.append(folder_paths.get_full_path_or_raise("diffusion_models", name))
+                candidates.append(resolve_file("diffusion_models", name))
             except (OSError, ValueError):
                 continue
         automatic = True
