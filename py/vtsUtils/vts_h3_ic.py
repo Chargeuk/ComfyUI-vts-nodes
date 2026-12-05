@@ -23,7 +23,7 @@ from comfy.ldm.minimax.model import FRAME_PER_TOKEN
 from vts_h3_ic_adapters import diffusers_hooks, native_lora_hooks, run_with_hooks
 from vts_h3_ic_projection import ICProjectionHooks
 from vts_h3_ic_time import prepare_timestep_data, select_sigmas
-from vts_h3_ic_paths import resolve_file
+from vts_h3_ic_paths import file_options, resolve_file
 from vts_stage_lora import _CurveTimeHook
 
 _CURVE = re.compile(r"^(?:transformer\.transformer_blocks\.(\d+)\.adaln_proj\.linear\.curve_([AB])|diffusion_model\.blocks\.(\d+)\.adaln_proj\.linear\.lora_([AB]))\.weight$")
@@ -122,7 +122,7 @@ def _basis_table(basis_path):
         automatic = False
     else:
         candidates = []
-        for name in folder_paths.get_filename_list("diffusion_models"):
+        for name in file_options("diffusion_models"):
             if "ref2va" not in name.lower() or not name.lower().endswith(".safetensors"):
                 continue
             try:

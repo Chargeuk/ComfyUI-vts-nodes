@@ -66,7 +66,8 @@ def resolve_directory(category, name, *, legacy_absolute=False):
 
 def file_options(category):
     names = (name.replace(os.sep, "/") for name in folder_paths.get_filename_list(category))
-    return [name for name in names if _safe_file(category, name)]
+    # AppleDouble files have model extensions but contain filesystem metadata.
+    return [name for name in names if not os.path.basename(name).startswith("._") and _safe_file(category, name)]
 
 
 def _safe_file(category, name):

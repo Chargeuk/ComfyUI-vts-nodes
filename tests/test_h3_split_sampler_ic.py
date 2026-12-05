@@ -10,6 +10,7 @@ from unittest import mock
 import pytest
 import torch
 from torch import nn
+from safetensors import SafetensorError
 from safetensors.torch import save_file
 
 from comfy.cli_args import args
@@ -245,10 +246,14 @@ def test_automatic_registered_canonical_basis(tmp_path, monkeypatch):
     basis = torch.arange(24, dtype=torch.float32).reshape(3, 8)
     path = tmp_path / "stock_ref2va.safetensors"
     save_file({"diffusion_model.adaln_t_table": basis}, str(path))
+    sidecar = tmp_path / ("._" + path.name)
+    sidecar.write_bytes(b"\xff" * 4096)
     monkeypatch.setattr(runtime, "_CANONICAL_TABLE_SHA256", hashlib.sha256(basis.numpy().tobytes()).hexdigest())
-    monkeypatch.setattr(runtime.folder_paths, "get_filename_list", lambda kind: [path.name])
+    monkeypatch.setattr(runtime.folder_paths, "get_filename_list", lambda kind: [sidecar.name, path.name])
     monkeypatch.setitem(runtime.folder_paths.folder_names_and_paths, "diffusion_models", ([str(tmp_path)], {".safetensors"}))
     torch.testing.assert_close(runtime._basis_table(""), basis)
+    with pytest.raises(SafetensorError):
+        runtime._basis_table(str(sidecar))
 
 
 def test_virtual_projection_rows_keep_colliding_endpoints_separate():
@@ -540,3 +545,21 @@ def test_ic_resolves_cache_and_selected_reference_at_node_boundary(ic_model_root
                              str(roots[paths.TIMESTEPS] / "default"))
     assert seen[1][-5:-1] == (str(roots[paths.SILENCE] / "sound.safetensors"), expected_source,
                               str(roots[paths.TIMESTEPS] / "default"), str(roots["checkpoints"] / "basis.safetensors"))
+
+
+def test_ic_dropdowns_exclude_appledouble_sidecars(ic_model_roots):
+    roots = ic_model_roots
+    paths = node.ic_paths
+    fields = (("ic_lora", "loras"), ("silence_path", paths.SILENCE),
+              ("timestep_source", paths.REFERENCE), ("canonical_basis_path", "diffusion_models"),
+              ("canonical_basis_path", "checkpoints"))
+    for _, category in fields:
+        folder = roots[category] / "nested"
+        folder.mkdir()
+        (folder / "model.safetensors").touch()
+        (folder / "._model.safetensors").write_bytes(b"metadata")
+    options = node.VTSMiniMaxH3SplitSamplerIC.INPUT_TYPES()["optional"]
+    for field, category in fields:
+        prefix = category + "/" if field == "canonical_basis_path" else ""
+        assert prefix + "nested/model.safetensors" in options[field][0]
+        assert prefix + "nested/._model.safetensors" not in options[field][0]
