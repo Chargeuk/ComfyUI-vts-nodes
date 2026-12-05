@@ -652,3 +652,79 @@ def test_restart_reuses_snapshot_after_synthetic_remount(tmp_path, monkeypatch):
     monkeypatch.setattr(builtins, "open", no_source_read)
     cache = cache_module.FileCache(tmp_path / "cache", 64)
     assert cache.resolve(source) == first["path"]
+
+
+@linux_only
+def test_direct_reader_uses_installed_cache_without_alias_or_probe_copy(tmp_path, monkeypatch):
+    import torch
+    from safetensors import safe_open
+    from safetensors.torch import save_file
+
+    source = tmp_path / "adapter.safetensors"
+    expected = torch.arange(12, dtype=torch.float32).reshape(3, 4)
+    save_file({"lora_A.weight": expected}, str(source), metadata={"alpha": "3"})
+    write_config(tmp_path, "cache", 10_000)
+    utils = fake_comfy(monkeypatch, lambda path: path)
+    cache_module.install(tmp_path)
+    access_spec = importlib.util.spec_from_file_location("separate_cache_access", PATH.parent / "vts_filecache_access.py")
+    access = importlib.util.module_from_spec(access_spec)
+    access_spec.loader.exec_module(access)
+
+    assert access.cached_path(source, allow_copy=False) == source
+    assert not list((tmp_path / "cache" / "objects").iterdir())
+    snapshot = access.cached_path(source)
+    assert Path(snapshot).parent == tmp_path / "cache" / "objects"
+    assert utils.load_torch_file(source) == snapshot
+    assert access.cached_path(source, allow_copy=False) == snapshot
+    with safe_open(str(snapshot), framework="pt", device="cpu") as handle:
+        assert handle.metadata() == {"alpha": "3"}
+        assert torch.equal(handle.get_tensor("lora_A.weight"), expected)
+
+    # A separately imported cache implementation must still use the already
+    # installed resolver and lease, not create another cache instance.
+    alias_spec = importlib.util.spec_from_file_location("another_cache_alias", PATH)
+    alias = importlib.util.module_from_spec(alias_spec)
+    alias_spec.loader.exec_module(alias)
+    alias.install(tmp_path)
+    assert access.cached_path(source) == snapshot
+    assert not alias._LEASES
+
+
+@linux_only
+def test_timestep_reader_probes_without_copy_and_resolves_once_per_instance(tmp_path, monkeypatch):
+    import torch
+    from safetensors.torch import save_file
+
+    time_spec = importlib.util.spec_from_file_location("direct_cache_time", PATH.parent / "vts_h3_ic_time.py")
+    timing = importlib.util.module_from_spec(time_spec)
+    time_spec.loader.exec_module(timing)
+    source = tmp_path / "block.safetensors"
+    projections = torch.arange(12, dtype=torch.float32).reshape(1, 3, 4)
+    save_file({"projections": projections}, str(source), metadata={"signature": "sig"})
+    write_config(tmp_path, "cache", 10_000)
+    utils = fake_comfy(monkeypatch, lambda path: path)
+    cache_module.install(tmp_path)
+    assert timing._valid_cache(source, "sig", 1)
+    assert not list((tmp_path / "cache" / "objects").iterdir())
+
+    resolve = utils.load_torch_file._vts_filecache_resolve
+    calls = []
+    def counted(path, **kwargs):
+        calls.append((path, kwargs))
+        return resolve(path, **kwargs)
+    monkeypatch.setattr(utils.load_torch_file, "_vts_filecache_resolve", counted)
+    data = timing.TimestepData(torch.tensor([1.0, 0.0]), "sig", {0: source}, True)
+    assert torch.equal(data.projection(0, 0, "target"), projections[0, 0])
+    assert torch.equal(data.projection(0, 0, "audio"), projections[0, 2])
+    assert len(calls) == 1
+    assert timing._valid_cache(source, "sig", 1)
+    assert len(calls) == 2 and calls[-1][1] == {"allow_copy": False}
+
+    replacement = projections + 100
+    save_file({"projections": replacement}, str(source), metadata={"signature": "sig"})
+    stat = source.stat()
+    os.utime(source, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
+    fresh = timing.TimestepData(torch.tensor([1.0, 0.0]), "sig", {0: source}, True)
+    assert torch.equal(fresh.projection(0, 0, "target"), replacement[0, 0])
+    assert torch.equal(data.projection(0, 0, "target"), projections[0, 0])
+    assert len(calls) == 3

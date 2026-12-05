@@ -576,3 +576,41 @@ def test_ic_dropdowns_exclude_appledouble_sidecars(ic_model_roots):
         prefix = category + "/" if field == "canonical_basis_path" else ""
         assert prefix + "nested/model.safetensors" in options[field][0]
         assert prefix + "nested/._model.safetensors" not in options[field][0]
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux flock cache")
+def test_direct_adapter_and_basis_use_shared_file_cache(tmp_path, monkeypatch):
+    import comfy.utils
+    from safetensors import safe_open as actual_safe_open
+
+    spec = importlib.util.spec_from_file_location("integration_filecache", ROOT / "py/vtsUtils/vts_filecache.py")
+    cache = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cache)
+    monkeypatch.setattr(comfy.utils, "load_torch_file", lambda path: path)
+    cache.install(tmp_path)
+    opened = []
+    def tracking_open(path, *args, **kwargs):
+        opened.append(Path(path))
+        return actual_safe_open(path, *args, **kwargs)
+    monkeypatch.setattr(runtime, "safe_open", tracking_open)
+
+    basis = tmp_path / "basis.safetensors"
+    table = torch.arange(24, dtype=torch.float32).reshape(3, 8)
+    save_file({"model.adaln_t_table": table}, str(basis))
+    assert torch.equal(runtime._basis_table(str(basis)), table)
+    objects = tmp_path / "tmp/filecache/objects"
+    assert opened[-1] == basis and not list(objects.iterdir())
+    # A previously cached checkpoint is used even by a selective basis probe.
+    snapshot = comfy.utils.load_torch_file(basis)
+    assert torch.equal(runtime._basis_table(str(basis)), table)
+    assert opened[-1] == Path(snapshot)
+
+    adapter = tmp_path / "adapter.safetensors"
+    weight = torch.arange(8, dtype=torch.float32).reshape(2, 4)
+    save_file({"adapter.lora_A.weight": weight}, str(adapter), metadata={"lora_alpha": "2"})
+    tensors, metadata = runtime._load_adapter(str(adapter))
+    assert torch.equal(tensors["adapter.lora_A.weight"], weight)
+    assert metadata == {"lora_alpha": "2"}
+    assert opened[-1].parent == objects and opened[-1] != adapter
+    assert runtime._load_adapter(str(adapter))[1] == metadata
+    assert opened[-1] == Path(comfy.utils.load_torch_file(adapter))

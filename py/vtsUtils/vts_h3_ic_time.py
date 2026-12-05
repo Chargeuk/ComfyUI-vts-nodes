@@ -11,12 +11,18 @@ import math
 import os
 from pathlib import Path
 import struct
+import sys
 import tempfile
 
 import torch
 import torch.nn.functional as F
 from safetensors import SafetensorError, safe_open
 from safetensors.torch import save_file
+
+_utils_dir = os.path.dirname(__file__)
+if _utils_dir not in sys.path:
+    sys.path.append(_utils_dir)
+from vts_filecache_access import cached_path
 
 _BLOCK_COUNT = 50
 _ROLES = ("target", "reference", "audio")
@@ -50,7 +56,7 @@ def select_sigmas(schedule, custom_sigmas=None):
 
 
 def _read_header(path):
-    path = Path(path)
+    path = Path(cached_path(path, allow_copy=False))
     with path.open("rb") as f:
         length_bytes = f.read(8)
         if len(length_bytes) != 8:
@@ -84,6 +90,7 @@ class _Source:
                 raise ValueError(f"Multiple reference indexes in {path}; select one explicitly")
             path = indexes[0] if indexes else path
         self.locations = {}
+        self._resolved_shards = {}
         if path.suffix == ".json":
             mapping = json.loads(path.read_text(encoding="utf-8")).get("weight_map", {})
             for key, shard in mapping.items():
@@ -111,7 +118,10 @@ class _Source:
         self.identity = [_file_id(p) for p in sorted({self.locations[k] for k in required})]
 
     def tensor(self, key):
-        with safe_open(str(self.locations[key]), framework="pt", device="cpu") as handle:
+        source = self.locations[key]
+        if source not in self._resolved_shards:
+            self._resolved_shards[source] = cached_path(source)
+        with safe_open(str(self._resolved_shards[source]), framework="pt", device="cpu") as handle:
             return handle.get_tensor(key).to(torch.float32)
 
 
@@ -127,7 +137,7 @@ def _adapter(handle, prefix, rank, scale):
 
 
 def _hyperflow_time(path):
-    with safe_open(str(path), framework="pt", device="cpu") as handle:
+    with safe_open(str(cached_path(path)), framework="pt", device="cpu") as handle:
         meta = handle.metadata() or {}
         try:
             gate, rank, alpha = float(meta["hyperflow_gate"]), int(meta["lora_rank"]), float(meta["lora_alpha"])
@@ -185,13 +195,16 @@ class TimestepData:
         self.signature = signature
         self.cache_hit = cache_hit
         self._files = files
+        self._resolved_files = {}
 
     def projection(self, block_index, step_index, role):
         if block_index != "final" and (not isinstance(block_index, int) or not 0 <= block_index < _BLOCK_COUNT):
             raise ValueError(f"Unknown IC projection {block_index!r}")
         if role not in _ROLES or not 0 <= step_index < self.sigmas.numel() - 1:
             raise ValueError("Invalid IC timestep step or role")
-        with safe_open(str(self._files[block_index]), framework="pt", device="cpu") as handle:
+        if block_index not in self._resolved_files:
+            self._resolved_files[block_index] = cached_path(self._files[block_index])
+        with safe_open(str(self._resolved_files[block_index]), framework="pt", device="cpu") as handle:
             tensor = handle.get_tensor("projections")
             if tensor.dtype != torch.float32:
                 raise ValueError("IC timestep cache has an invalid projection dtype; regenerate the cache")
@@ -203,7 +216,7 @@ class TimestepData:
 
 def _valid_cache(path, signature, steps):
     try:
-        with safe_open(str(path), framework="pt", device="cpu") as handle:
+        with safe_open(str(cached_path(path, allow_copy=False)), framework="pt", device="cpu") as handle:
             tensor = handle.get_slice("projections")
             shape = tensor.get_shape()
             return (handle.metadata() or {}).get("signature") == signature and tensor.get_dtype() == "F32" and len(shape) == 3 and tuple(shape[:2]) == (steps, 3) and shape[2] > 0

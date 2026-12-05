@@ -24,6 +24,7 @@ from vts_h3_ic_adapters import diffusers_hooks, native_lora_hooks, patcher_adapt
 from vts_h3_ic_projection import ICProjectionHooks
 from vts_h3_ic_time import prepare_timestep_data, select_sigmas
 from vts_h3_ic_paths import file_options, resolve_file
+from vts_filecache_access import cached_path
 from vts_stage_lora import _CurveTimeHook
 
 _CURVE = re.compile(r"^(?:transformer\.transformer_blocks\.(\d+)\.adaln_proj\.linear\.curve_([AB])|diffusion_model\.blocks\.(\d+)\.adaln_proj\.linear\.lora_([AB]))\.weight$")
@@ -98,7 +99,7 @@ def preflight(ic_lora, hyperflow_lora, lms_lora, strength_ic, strength_lms, acce
 
 def _load_adapter(path):
     logging.info("[VTS IC] Loading adapter file %s", os.path.basename(path))
-    with safe_open(path, framework="pt", device="cpu") as handle:
+    with safe_open(str(cached_path(path)), framework="pt", device="cpu") as handle:
         metadata = handle.metadata() or {}
         tensors = {key: handle.get_tensor(key) for key in handle.keys()}
     if not tensors:
@@ -136,7 +137,7 @@ def _basis_table(basis_path):
                 raise ValueError("The supplied canonical H3 basis file does not exist")
             continue
         try:
-            with safe_open(path, framework="pt", device="cpu") as handle:
+            with safe_open(str(cached_path(path, allow_copy=False)), framework="pt", device="cpu") as handle:
                 keys = [k for k in handle.keys() if k.endswith("adaln_t_table")]
                 if len(keys) != 1:
                     if not automatic:
@@ -207,7 +208,7 @@ def _curve_hooks(model, tensors, strength, basis_path):
 def _silence(path, audio, audio_vae=None):
     if not path or not os.path.isfile(path):
         raise ValueError("IC refinement requires the official silent-audio latent safetensors file")
-    with safe_open(path, framework="pt", device="cpu") as handle:
+    with safe_open(str(cached_path(path)), framework="pt", device="cpu") as handle:
         keys = list(handle.keys())
         if "audio_latents" in keys:
             key = "audio_latents"

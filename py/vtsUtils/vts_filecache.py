@@ -207,7 +207,7 @@ class FileCache:
                 used -= actual_size
         return used + needed <= self.max_bytes
 
-    def resolve(self, filename):
+    def resolve(self, filename, *, allow_copy=True):
         requested = os.path.abspath(os.fsdecode(os.fspath(filename)))
         source = os.path.realpath(requested)
         if os.path.commonpath((self.root, source)) == self.root:
@@ -244,6 +244,9 @@ class FileCache:
                     db.execute("UPDATE entries SET last_used=? WHERE key=?", (time.time_ns(), key))
                     db.commit()
                     return destination if _same_source(requested, source, identity) else None
+                if not allow_copy:
+                    db.commit()
+                    return None
                 if not self._reserve(db, used, stat.st_size):
                     db.commit()
                     return None
@@ -300,20 +303,24 @@ def install(root):
         _LOG.warning("VTS file cache disabled: %s", exc)
         return
 
+    def resolve_path(path, *, allow_copy=True):
+        try:
+            name = os.fsdecode(os.fspath(path))
+        except TypeError:
+            return path
+        if not name.lower().endswith((".safetensors", ".sft")):
+            return path
+        try:
+            snapshot = cache.resolve(path, allow_copy=allow_copy)
+        except Exception as exc:
+            _LOG.warning("VTS file cache bypass for %s: %s", name, exc)
+            snapshot = None
+        return snapshot if snapshot is not None else path
+
     @functools.wraps(current)
     def cached(ckpt, *args, **kwargs):
-        try:
-            path = os.fsdecode(os.fspath(ckpt))
-        except TypeError:
-            return current(ckpt, *args, **kwargs)
-        if not path.lower().endswith((".safetensors", ".sft")):
-            return current(ckpt, *args, **kwargs)
-        try:
-            snapshot = cache.resolve(path)
-        except Exception as exc:
-            _LOG.warning("VTS file cache bypass for %s: %s", path, exc)
-            snapshot = None
-        return current(snapshot if snapshot is not None else ckpt, *args, **kwargs)
+        return current(resolve_path(ckpt), *args, **kwargs)
 
     cached._vts_filecache_wrapper = True
+    cached._vts_filecache_resolve = resolve_path
     comfy.utils.load_torch_file = cached

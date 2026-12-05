@@ -166,7 +166,7 @@ def _custom(value):
         return None
     path = Path(value)
     if path.is_file() and path.suffix == ".safetensors":
-        with safe_open(str(path), framework="pt", device="cpu") as handle:
+        with safe_open(str(ic.cached_path(path)), framework="pt", device="cpu") as handle:
             if "sigmas" not in handle.keys():
                 raise ValueError("Custom safetensors file must contain a 'sigmas' tensor")
             return handle.get_tensor("sigmas")

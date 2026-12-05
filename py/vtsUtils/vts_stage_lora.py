@@ -3,6 +3,7 @@ import logging
 import math
 import os
 import re
+import sys
 import uuid
 
 import torch
@@ -16,6 +17,11 @@ import comfy.utils
 from comfy.weight_adapter.base import WeightAdapterBase
 from comfy.weight_adapter.bypass import BypassForwardHook
 import folder_paths
+
+_utils_dir = os.path.dirname(__file__)
+if _utils_dir not in sys.path:
+    sys.path.append(_utils_dir)
+from vts_filecache_access import cached_path
 
 
 class _DraftResidency:
@@ -145,7 +151,7 @@ def _reference_table(name):
             continue
         try:
             path = folder_paths.get_full_path_or_raise("diffusion_models", candidate)
-            with safe_open(path, framework="pt", device="cpu") as handle:
+            with safe_open(str(cached_path(path, allow_copy=False)), framework="pt", device="cpu") as handle:
                 keys = [key for key in handle.keys() if key.endswith("adaln_t_table")]
                 if len(keys) != 1:
                     continue

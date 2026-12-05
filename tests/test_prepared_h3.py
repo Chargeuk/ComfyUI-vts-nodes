@@ -467,3 +467,21 @@ def test_prepared_vdn_rejects_unrelated_compiler_guard(tmp_path):
     model.add_wrapper_with_key(WrappersMP.APPLY_MODEL, "vdn_h3_compiler", lambda *args: None)
     with pytest.raises(ValueError, match="Unsupported VDN compiler wrapper"):
         NODE._check_supported(model)
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux flock cache")
+def test_prepared_model_lazy_branches_retain_cached_snapshot(tmp_path, monkeypatch):
+    model, _ = with_vdn(tmp_path, tiny_model())
+    path = NODE._save(model, "cached_prepared")
+    cache_spec = importlib.util.spec_from_file_location("prepared_filecache_test", ROOT / "py/vtsUtils/vts_filecache.py")
+    cache = importlib.util.module_from_spec(cache_spec)
+    cache_spec.loader.exec_module(cache)
+    monkeypatch.setattr(comfy.utils, "load_torch_file", lambda source: source)
+    cache.install(tmp_path)
+
+    loaded, _ = NODE._load(path)
+    _, state = NODE._capture(loaded)
+    lazy = state.branches[0].w["beta_proj.weight"]
+    assert Path(lazy._path).parent == tmp_path / "tmp/filecache/objects"
+    assert lazy._path == comfy.utils.load_torch_file(path)
+    assert lazy.resolve(torch.device("cpu")).shape == (2, 32)

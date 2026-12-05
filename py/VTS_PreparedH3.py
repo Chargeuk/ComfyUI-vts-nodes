@@ -23,6 +23,11 @@ import comfy.model_sampling
 import comfy.sd
 import comfy.utils
 
+_utils_dir = str(Path(__file__).resolve().parent / "vtsUtils")
+if _utils_dir not in sys.path:
+    sys.path.append(_utils_dir)
+from vts_filecache_access import cached_path
+
 
 log = logging.getLogger("comfy.vts.prepared_h3")
 META = "vts_prepared_h3"
@@ -372,7 +377,7 @@ def _pack_branches(state, stack):
             if not isinstance(weight, LazyBranchTensor):
                 raise ValueError("Expected disk-backed VDN branch weights. Update the Chargeuk VDN fork.")
             if weight._path not in handles:
-                handles[weight._path] = stack.enter_context(safe_open(weight._path, framework="pt", device="cpu"))
+                handles[weight._path] = stack.enter_context(safe_open(str(cached_path(weight._path)), framework="pt", device="cpu"))
             handle = handles[weight._path]
             tensors[key] = handle.get_tensor(weight._key)
             entry = dict(key=key, shape=list(weight.shape), dtype=str(weight.dtype).removeprefix("torch."))
@@ -630,7 +635,8 @@ def _load(path, overrides=None, compatibility="require matching attention code",
                      "float16": {"dtype": torch.float16}, "float32": {"dtype": torch.float32}}
     if weight_dtype not in dtype_options:
         raise ValueError("Invalid load dtype.")
-    with safe_open(str(path), framework="pt", device="cpu") as handle:
+    load_path = cached_path(path)
+    with safe_open(str(load_path), framework="pt", device="cpu") as handle:
         manifest = _read_manifest(handle)
         if manifest["code"] != _fingerprints(manifest["variant"]):
             message = "Attention code changed since this export. Re-export, or explicitly allow changed code and re-test quality."
@@ -640,7 +646,7 @@ def _load(path, overrides=None, compatibility="require matching attention code",
         runtime = _apply_common(manifest["runtime"], overrides)
         weights, stage_bytes = (None, 0)
         if "vdn" in runtime:
-            weights, stage_bytes = _unpack_branches(path, handle, manifest["vdn"])
+            weights, stage_bytes = _unpack_branches(load_path, handle, manifest["vdn"])
         sd = {key: handle.get_tensor(key) for key in handle.keys() if not key.startswith(BRANCH)}
         metadata = {key: value for key, value in (handle.metadata() or {}).items() if key != META}
         model = comfy.sd.load_diffusion_model_state_dict(sd, model_options=dtype_options[weight_dtype], metadata=metadata)
