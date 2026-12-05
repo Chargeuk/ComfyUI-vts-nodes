@@ -1,0 +1,389 @@
+"""CPU fixture coverage for the combined H3 IC node and its temporary hooks."""
+
+import importlib.util
+from pathlib import Path
+import sys
+from types import SimpleNamespace
+from unittest import mock
+
+import pytest
+import torch
+from torch import nn
+from safetensors.torch import save_file
+
+from comfy.cli_args import args
+args.cpu = True
+from comfy.nested_tensor import NestedTensor
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "py"))
+sys.path.insert(0, str(ROOT / "py" / "vtsUtils"))
+import VTS_H3SplitSamplerIC as node
+import VTS_H3SplitSampler as legacy
+import vts_h3_ic as runtime
+from vts_h3_ic_adapters import LinearDelta, run_with_hooks
+from vts_h3_ic_projection import ICProjectionHooks
+
+
+def latent():
+    video = torch.arange(24 * 2 * 2 * 2, dtype=torch.float32).reshape(1, 24, 2, 2, 2)
+    audio = torch.arange(32 * 2 * 9, dtype=torch.float32).reshape(1, 32, 2, 9)
+    return {"samples": NestedTensor((video, audio)), "tag": "preserved"}
+
+
+def node_args():
+    return dict(model=object(), positive=object(), negative=object(), latent_image=latent(), sampler=object(),
+                sigmas=torch.tensor([1.0, 0.5, 0.0]), split_step=1, seed=8, cfg=2.0,
+                upscale_and_refine=False)
+
+
+def test_disabled_reuses_first_pass_and_output_alias(monkeypatch):
+    args = node_args()
+    draft = latent()
+    stage_one, stage_two = object(), object()
+    seen = []
+
+    def first(self, *pos, **kw):
+        seen.append((pos, kw))
+        return draft, None
+
+    monkeypatch.setattr(node.VTSMiniMaxH3SplitSampler.sample, "_vts_latent_original", first)
+    monkeypatch.setattr(node, "refine", lambda *a, **k: pytest.fail("disabled IC ran"))
+    args.update(stage_1_lora_stack=stage_one, stage_2_lora_stack=stage_two)
+    original, second = node.VTSMiniMaxH3SplitSamplerIC().sample(**args)
+    assert original is second and original is draft
+    assert seen[0][0][-1] is False
+    assert seen[0][1] == {"stage_1_lora_stack": stage_one, "stage_2_lora_stack": stage_two}
+
+
+def test_disabled_first_pass_matches_existing_sampler(monkeypatch):
+    args = node_args()
+    seen = []
+    def prepare(model, first, second, **kwargs):
+        return model, None
+    def sample(model, latent_image, sampler, sigmas, seed, cfg, positive, negative, *rest, **kwargs):
+        seen.append((model, sampler, sigmas, seed, cfg, positive, negative))
+        return latent_image.copy()
+    monkeypatch.setattr(legacy, "prepare_stage_loras", prepare)
+    monkeypatch.setattr(legacy, "_sample", sample)
+    expected = legacy.VTSMiniMaxH3SplitSampler().sample(**args)
+    actual = node.VTSMiniMaxH3SplitSamplerIC().sample(**args)
+    assert seen[0] == seen[1]
+    torch.testing.assert_close(actual[0]["samples"].tensors[0], expected[0]["samples"].tensors[0])
+    assert actual[0] is actual[1]
+
+
+@pytest.mark.parametrize("schedule,expected", [(node._SCHEDULE[0], 4), (node._SCHEDULE[1], 5), (node._SCHEDULE[2], 3)])
+def test_node_phase_flow_and_custom_schedule(monkeypatch, schedule, expected):
+    args = node_args()
+    original, upscaled, refined = latent(), latent(), latent()
+    seen = []
+    monkeypatch.setattr(node, "preflight", lambda *a: None)
+    monkeypatch.setattr(node.VTSMiniMaxH3SplitSampler.sample, "_vts_latent_original", lambda *a, **k: (original, None))
+    monkeypatch.setattr(node.MiniMaxH3LatentUpscaleWithModel, "execute", lambda *a: (upscaled,))
+    monkeypatch.setattr(node, "refine", lambda *a: seen.append(a) or refined)
+    args.update(upscale_and_refine=True, clip=object(), video_vae=object(), upscale_model=object(),
+                refinement_sigma_schedule=schedule, refine_sigmas=torch.tensor([0.9, 0.4, 0.0]), refine_seed=-1)
+    result = node.VTSMiniMaxH3SplitSamplerIC().sample(**args)
+    assert result == (original, refined)
+    assert seen[0][0] is args["model"] and seen[0][1] is original and seen[0][2] is upscaled
+    assert len(seen[0][11]) == expected and seen[0][12] == args["seed"]
+
+
+def test_independent_disk_output_controls_and_disabled_alias(tmp_path, monkeypatch):
+    args = node_args()
+    draft = latent()
+    monkeypatch.setattr(node.VTSMiniMaxH3SplitSampler.sample, "_vts_latent_original", lambda *a, **k: (draft, None))
+    original, second = node.VTSMiniMaxH3SplitSamplerIC().sample(
+        **args, latent_return_type="DiskLatent", latent_output_dir=str(tmp_path),
+        upscaled_latent_return_type="Tensor")
+    assert original is second
+    assert original is not draft
+
+
+def test_enabled_outputs_use_independent_disk_controls(tmp_path, monkeypatch):
+    args = node_args()
+    original, upscaled, refined = latent(), latent(), latent()
+    monkeypatch.setattr(node, "preflight", lambda *a: None)
+    monkeypatch.setattr(node.VTSMiniMaxH3SplitSampler.sample, "_vts_latent_original", lambda *a, **k: (original, None))
+    monkeypatch.setattr(node.MiniMaxH3LatentUpscaleWithModel, "execute", lambda *a: (upscaled,))
+    monkeypatch.setattr(node, "refine", lambda *a: refined)
+    args.update(upscale_and_refine=True, clip=object(), video_vae=object(), upscale_model=object())
+    first, second = node.VTSMiniMaxH3SplitSamplerIC().sample(
+        **args, latent_return_type="DiskLatent", latent_output_dir=str(tmp_path),
+        upscaled_latent_return_type="Tensor")
+    assert first is not original and second is refined
+
+
+def test_preflight_missing_required_asset_stops_before_first_pass(monkeypatch, tmp_path):
+    args = node_args()
+    monkeypatch.setattr(node.VTSMiniMaxH3SplitSampler.sample, "_vts_latent_original",
+                        lambda *a, **k: pytest.fail("draft sampling started before asset check"))
+    monkeypatch.setattr(runtime, "_path", lambda name: str(tmp_path / name))
+    args.update(upscale_and_refine=True, clip=object(), video_vae=object(), upscale_model=object(),
+                ic_lora="ic", lms_lora="lms", silence_path=str(tmp_path / "missing.safetensors"))
+    with pytest.raises(ValueError, match="silent-audio"):
+        node.VTSMiniMaxH3SplitSamplerIC().sample(**args)
+
+
+def test_preflight_missing_ic_stops_before_first_pass(monkeypatch, tmp_path):
+    args = node_args()
+    monkeypatch.setattr(node.VTSMiniMaxH3SplitSampler.sample, "_vts_latent_original",
+                        lambda *a, **k: pytest.fail("draft sampling started before asset check"))
+    def missing(name):
+        raise FileNotFoundError(f"Missing adapter {name}")
+    monkeypatch.setattr(runtime, "_path", missing)
+    args.update(upscale_and_refine=True, clip=object(), video_vae=object(), upscale_model=object(),
+                ic_lora="missing-ic", lms_lora="lms", silence_path=str(tmp_path / "silence"))
+    with pytest.raises(FileNotFoundError, match="missing-ic"):
+        node.VTSMiniMaxH3SplitSamplerIC().sample(**args)
+
+
+def test_preflight_disabled_strength_and_no_hyperflow_skip_irrelevant_paths(tmp_path, monkeypatch):
+    silence = tmp_path / "silence.safetensors"
+    silence.touch()
+    monkeypatch.setattr(runtime, "_path", lambda name: pytest.fail("irrelevant adapter path checked"))
+    runtime.preflight("None", "None", "None", 0, 0, node._ACCEL[1], str(silence), "missing", "")
+
+
+def test_reference_uses_draft_latent_without_reencoding(monkeypatch):
+    draft = latent()
+    frames = torch.rand(5, 32, 32, 3)
+    vae = SimpleNamespace(decode_tiled=lambda *a, **k: frames)
+    calls = []
+    cond = [[torch.ones(1), {}]]
+    def encode(*args, **kwargs):
+        calls.append((args, kwargs))
+        return (cond, None)
+    monkeypatch.setattr(runtime.MiniMaxH3ReferenceToVideo, "execute", encode)
+    out = runtime._reference(object(), vae, draft, 64, 64, "trees")
+    assert calls[0][1]["vae"] is None and calls[0][1]["ref_videos"]["ref_video_1"] is frames
+    assert "<Video 1>" in calls[0][0][1]
+    assert out[0][1]["minimax_refs"][0]["latent"] is draft["samples"].tensors[0]
+
+
+def test_silence_longer_duration_encodes_actual_audio(tmp_path):
+    path = tmp_path / "silence.safetensors"
+    save_file({"silent_latent": torch.ones(1, 3, 2, 32)}, str(path))
+    audio = torch.ones(1, 32, 2, 9)
+    with pytest.raises(ValueError, match="too short"):
+        runtime._silence(str(path), audio)
+    seen = []
+    def encode(waveform):
+        seen.append(waveform)
+        return torch.zeros(1, 32, 2, 10)
+    value = runtime._silence(str(path), audio, SimpleNamespace(encode=encode, audio_sample_rate=32000))
+    assert seen[0].shape[0] == 1 and seen[0].shape[-1] == 2 and not seen[0].any()
+    assert value.shape == audio.shape and not value.any()
+
+
+def test_official_silence_audio_latents_layout_and_auxiliary_keys(tmp_path):
+    path = tmp_path / "official-silence.safetensors"
+    official = torch.arange(2 * 32 * 207, dtype=torch.float32).reshape(2, 32, 207).to(torch.bfloat16)
+    save_file({"audio_latents": official, "auxiliary": torch.ones(1)}, str(path))
+    audio = torch.zeros(1, 32, 2, 207)
+    result = runtime._silence(str(path), audio)
+    torch.testing.assert_close(result, official.permute(1, 0, 2).unsqueeze(0).float())
+
+
+def test_silence_finds_unambiguous_compatible_tensor_with_auxiliary_keys(tmp_path):
+    path = tmp_path / "silence-compat.safetensors"
+    latent = torch.ones(2, 32, 9)
+    save_file({"silence": latent, "auxiliary": torch.ones(1)}, str(path))
+    output = runtime._silence(str(path), torch.zeros(1, 32, 2, 9))
+    torch.testing.assert_close(output, latent.permute(1, 0, 2).unsqueeze(0))
+
+
+@pytest.mark.parametrize("hyperflow", [False, True])
+@pytest.mark.parametrize("native_width", [8, 16])
+def test_conventional_lms_uses_canonical_coordinates_in_both_modes(tmp_path, monkeypatch, hyperflow, native_width):
+    basis = tmp_path / "canonical.safetensors"
+    save_file({"diffusion_model.adaln_t_table": torch.full((3, 8), 2.0)}, str(basis))
+    layer = nn.Linear(native_width, 1, bias=False)
+    layer.weight.data.zero_()
+    class Model:
+        use_adaln_curves = native_width == 8
+        def __init__(self):
+            self.blocks = [SimpleNamespace(adaln_proj=SimpleNamespace(linear=layer))]
+            self.final_layer = SimpleNamespace(adaln_proj=SimpleNamespace(linear=nn.Linear(native_width, 1)))
+        def _time_embedding(self, times, device, dtype):
+            return torch.full((len(times), native_width), 7.0)
+        def _run_blocks(self, h, embedding, segments, layout, options):
+            return layer(embedding), segments
+    dm = Model()
+    model = SimpleNamespace(model=SimpleNamespace(diffusion_model=dm))
+    factors = {"diffusion_model.blocks.0.adaln_proj.linear.lora_A.weight": torch.ones(1, 8),
+               "diffusion_model.blocks.0.adaln_proj.linear.lora_B.weight": torch.ones(1, 1)}
+    assert all(runtime._CURVE.fullmatch(key) for key in factors)
+    curves = runtime._curve_hooks(model, factors, 1.0, str(basis))
+    hooks = []
+    if hyperflow:
+        class Provider:
+            sigmas = torch.tensor([0.5, 0.0])
+            def projection(self, index, step, role):
+                return torch.tensor([5.0])
+        projection = ICProjectionHooks(dm, Provider())
+        projection.curve_states.append(curves[0])
+        hooks.append(projection)
+    hooks.extend(curves)
+    layout = SimpleNamespace(segments=[(0, 1, "video")])
+    def invoke():
+        embedding = dm._time_embedding([0.5], "cpu", torch.float32)
+        return dm._run_blocks(None, embedding, [(0, 1, 0)], layout, {})
+    result, segments = run_with_hooks(hooks, invoke)
+    row = segments[0][2] // 3
+    assert result[row].item() == pytest.approx(21.0 if hyperflow else 16.0)
+    assert "forward" not in layer.__dict__
+
+
+def test_automatic_registered_canonical_basis(tmp_path, monkeypatch):
+    import hashlib
+    basis = torch.arange(24, dtype=torch.float32).reshape(3, 8)
+    path = tmp_path / "stock_ref2va.safetensors"
+    save_file({"diffusion_model.adaln_t_table": basis}, str(path))
+    monkeypatch.setattr(runtime, "_CANONICAL_TABLE_SHA256", hashlib.sha256(basis.numpy().tobytes()).hexdigest())
+    monkeypatch.setattr(runtime.folder_paths, "get_filename_list", lambda kind: [path.name])
+    monkeypatch.setattr(runtime.folder_paths, "get_full_path_or_raise", lambda kind, name: str(path))
+    torch.testing.assert_close(runtime._basis_table(""), basis)
+
+
+def test_virtual_projection_rows_keep_colliding_endpoints_separate():
+    class Provider:
+        sigmas = torch.tensor([0.0005, 0.0])
+        def projection(self, index, step, role):
+            return torch.tensor([{"reference": 2.0, "target": 7.0, "audio": 11.0}[role]])
+
+    class Model:
+        def __init__(self):
+            block = SimpleNamespace(adaln_proj=SimpleNamespace(linear=nn.Linear(1, 1)))
+            self.blocks = [block]
+            self.final_layer = SimpleNamespace(adaln_proj=SimpleNamespace(linear=nn.Linear(1, 1)))
+        def _time_embedding(self, unique, device, dtype):
+            return torch.zeros(len(unique), 1)
+        def _run_blocks(self, h, embedding, segments, layout, options):
+            return self.blocks[0].adaln_proj.linear(embedding), segments
+
+    model = Model()
+    hooks = ICProjectionHooks(model, Provider())
+    layout = SimpleNamespace(segments=[(0, 1, "ref_img"), (1, 2, "video"), (2, 3, "audio")])
+    def execute():
+        embedding = model._time_embedding([0.9995, 1.0], "cpu", torch.float32)
+        return model._run_blocks(None, embedding, [(0, 1, 0), (1, 2, 0), (2, 3, 5)], layout, {})
+    result, segments = run_with_hooks([hooks], execute)
+    values = [result[row // 3, 0].item() for _, _, row in segments]
+    assert values == [2.0, 7.0, 11.0]
+    assert "_time_embedding" not in model.__dict__ and "_run_blocks" not in model.__dict__
+    assert "forward" not in model.blocks[0].adaln_proj.linear.__dict__
+
+
+@pytest.mark.parametrize("acceleration", node._ACCEL)
+def test_ic_hooks_cover_condition_preparation_and_preserve_audio(monkeypatch, acceleration):
+    draft, upscaled = latent(), latent()
+    video, audio = draft["samples"].tensors
+    original_audio = audio.clone()
+    token_layer = nn.Linear(1, 1, bias=False)
+    token_layer.weight.data.zero_()
+    dm = SimpleNamespace(token_layer=token_layer)
+    sampling = object()
+    shifted = object()
+    base = SimpleNamespace(diffusion_model=dm, model_sampling=sampling)
+    model = SimpleNamespace(model=base, object_patches={}, model_options={"transformer_options": {}})
+    clone = SimpleNamespace(model=base, object_patches={"model_sampling": shifted}, object_patches_backup={},
+                            model_options={"transformer_options": {"minimax_h3_sigma_shift_audio": 12.0,
+                                                                   "minimax_h3_sigma_shift_video": 12.0}})
+    hook = LinearDelta(token_layer, torch.ones(1, 1), torch.ones(1, 1))
+    monkeypatch.setattr(runtime.MiniMaxH3SigmaShift, "execute", lambda *a: (clone,))
+    monkeypatch.setattr(runtime, "_reference", lambda *a: [[torch.ones(1), {}]])
+    monkeypatch.setattr(runtime, "_silence", lambda *a: torch.zeros_like(audio))
+    monkeypatch.setattr(runtime, "_path", lambda name: name)
+    monkeypatch.setattr(runtime, "_load_adapter", lambda name: ({"dummy": torch.ones(1)}, {"lora_alpha": "1", "lora_rank": "1"}))
+    monkeypatch.setattr(runtime, "diffusers_hooks", lambda dm, tensors, *a, **kw: [hook] if not kw else [])
+    monkeypatch.setattr(runtime, "_diffusers_pairs", lambda tensors, **kw: tensors)
+    monkeypatch.setattr(runtime.comfy.sample, "prepare_noise", lambda samples, *a: NestedTensor(tuple(torch.zeros_like(t) for t in samples.tensors)))
+    monkeypatch.setattr(runtime.latent_preview, "prepare_callback", lambda *a: lambda *a: None)
+    monkeypatch.setattr(runtime.comfy.samplers, "sampler_object", lambda name: object())
+    if acceleration == node._ACCEL[0]:
+        monkeypatch.setattr(runtime, "prepare_timestep_data", lambda *a, **k: SimpleNamespace(cache_hit=True, sigmas=torch.tensor([0.5, 0.0])))
+        monkeypatch.setattr(runtime, "ICProjectionHooks", lambda *a: SimpleNamespace(inject=lambda: None, eject=lambda: None, curve_states=[]))
+    else:
+        monkeypatch.setattr(runtime, "prepare_timestep_data", lambda *a, **k: pytest.fail("No-HF called provider"))
+
+    def sample(model, noise, cfg, sampler, sigmas, positive, negative, samples, **kwargs):
+        # Native process_conds runs inside sample_custom before its inner sampling hooks.
+        clone.object_patches_backup["model_sampling"] = base.model_sampling
+        base.model_sampling = shifted
+        torch.testing.assert_close(token_layer(torch.ones(1, 1)), torch.ones(1, 1))
+        kwargs["callback"](0, None, None, 1)
+        return NestedTensor((samples.tensors[0] + 1, torch.ones_like(samples.tensors[1])))
+    monkeypatch.setattr(runtime.comfy.sample, "sample_custom", sample)
+    output = runtime.refine(model, draft, upscaled, object(), object(), "ic", "hf", "lms", 1, 0,
+                            acceleration, torch.tensor([0.5, 0.0]), 5, "", "silence", "", "cache", "")
+    assert output["samples"].tensors[1] is audio
+    torch.testing.assert_close(audio, original_audio, rtol=0, atol=0)
+    torch.testing.assert_close(output["samples"].tensors[0], upscaled["samples"].tensors[0] + 1)
+    assert "forward" not in token_layer.__dict__ and "comfy_force_forward" not in token_layer.__dict__
+    assert base.model_sampling is sampling and not clone.object_patches_backup
+    assert not clone.object_patches and not clone.model_options["transformer_options"]
+
+
+@pytest.mark.parametrize("exc", [RuntimeError("inference failed"), KeyboardInterrupt()])
+def test_hooks_restore_original_forward_and_flags_on_failure(exc):
+    layer = nn.Linear(1, 1)
+    hook = LinearDelta(layer, torch.ones(1, 1), torch.ones(1, 1))
+    def fail():
+        raise exc
+    with pytest.raises(type(exc)):
+        run_with_hooks([hook], fail)
+    assert "forward" not in layer.__dict__ and "comfy_force_forward" not in layer.__dict__
+
+
+@pytest.mark.parametrize("exc", [RuntimeError("sample failed"), KeyboardInterrupt()])
+@pytest.mark.parametrize("preexisting_backup", [False, True])
+def test_refinement_failure_restores_sampling_and_hook(monkeypatch, exc, preexisting_backup):
+    draft, upscaled = latent(), latent()
+    audio = draft["samples"].tensors[1]
+    saved_audio = audio.clone()
+    layer = nn.Linear(1, 1)
+    original_sampling, temporary_sampling = object(), object()
+    baseline_sampling = object()
+    shared_backups = {"model_sampling": baseline_sampling} if preexisting_backup else {}
+    base = SimpleNamespace(diffusion_model=SimpleNamespace(layer=layer), model_sampling=original_sampling)
+    model = SimpleNamespace(model=base, object_patches={"model_sampling": original_sampling} if preexisting_backup else {},
+                            object_patches_backup=shared_backups, model_options={"transformer_options": {}})
+    clone = SimpleNamespace(model=base, object_patches={"model_sampling": temporary_sampling},
+                            object_patches_backup=shared_backups, model_options={"transformer_options": {}})
+    hook = LinearDelta(layer, torch.ones(1, 1), torch.ones(1, 1))
+    monkeypatch.setattr(runtime.MiniMaxH3SigmaShift, "execute", lambda *a: (clone,))
+    monkeypatch.setattr(runtime, "_reference", lambda *a: [])
+    monkeypatch.setattr(runtime, "_silence", lambda *a: torch.zeros_like(audio))
+    monkeypatch.setattr(runtime, "_path", lambda value: value)
+    monkeypatch.setattr(runtime, "_load_adapter", lambda value: ({"dummy": torch.ones(1)}, {}))
+    monkeypatch.setattr(runtime, "_diffusers_pairs", lambda value: value)
+    monkeypatch.setattr(runtime, "diffusers_hooks", lambda *a: [hook])
+    monkeypatch.setattr(runtime.comfy.sample, "prepare_noise", lambda value, *a: NestedTensor(tuple(torch.zeros_like(t) for t in value.tensors)))
+    monkeypatch.setattr(runtime.latent_preview, "prepare_callback", lambda *a: lambda *a: None)
+    monkeypatch.setattr(runtime.comfy.samplers, "sampler_object", lambda name: object())
+    def fail(*a, **kw):
+        clone.object_patches_backup.setdefault("model_sampling", original_sampling)
+        base.model_sampling = temporary_sampling
+        raise exc
+    monkeypatch.setattr(runtime.comfy.sample, "sample_custom", fail)
+    with pytest.raises(type(exc)):
+        runtime.refine(model, draft, upscaled, object(), object(), "ic", "", "", 1, 0,
+                       node._ACCEL[1], torch.tensor([0.5, 0.0]), 1, "", "", "", "", "")
+    assert base.model_sampling is original_sampling
+    if preexisting_backup:
+        assert shared_backups["model_sampling"] is baseline_sampling
+        assert clone.object_patches["model_sampling"] is original_sampling
+    else:
+        assert "model_sampling" not in shared_backups
+    assert "forward" not in layer.__dict__ and "comfy_force_forward" not in layer.__dict__
+    torch.testing.assert_close(audio, saved_audio, rtol=0, atol=0)
+
+
+def test_native_adaln_projection_handles_virtual_rows():
+    from comfy.ldm.minimax.model import AdalnProj
+    projection = AdalnProj(t_dim=1, hidden=1, expand=6, modalities=3, operations=nn)
+    values = projection(torch.ones(4, 1))
+    assert len(values) == 6
+    assert all(item.shape == (12, 1) for item in values)

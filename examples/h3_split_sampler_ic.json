@@ -1,0 +1,50 @@
+{
+  "_example_format": "ComfyUI API-prompt node fragment; merge into a complete H3 prompt and replace the connection IDs with IDs from that prompt. This file is not a standalone runnable prompt or a frontend workflow export.",
+  "_wiring_contract": {
+    "model": ["<H3 model node id>", 0],
+    "positive": ["<H3 positive conditioning node id>", 0],
+    "negative": ["<negative conditioning node id>", 0],
+    "latent_image": ["<native nested H3 AV latent node id>", 0],
+    "sampler": ["<KSamplerSelect configured for res_multistep>", 0],
+    "sigmas": ["<BasicScheduler connected to the shifted H3 model>", 0],
+    "optional.clip": ["<H3 Qwen CLIP loader node id>", 0],
+    "optional.video_vae": ["<H3 video VAE loader node id>", 0],
+    "optional.audio_vae": ["<H3 audio VAE loader node id; only for silence longer than supplied latent>", 0],
+    "optional.upscale_model": ["<MiniMax H3 latent upscaler loader node id>", 0],
+    "outputs": "Connect output 0 to the draft decode/save path and output 1 to the refined decode/save path."
+  },
+  "node": {
+    "class_type": "VTSMiniMaxH3SplitSamplerIC",
+    "inputs": {
+      "model": ["<H3 model node id>", 0],
+      "positive": ["<H3 positive conditioning node id>", 0],
+      "negative": ["<negative conditioning node id>", 0],
+      "latent_image": ["<native nested H3 AV latent node id>", 0],
+      "sampler": ["<KSamplerSelect configured for res_multistep>", 0],
+      "sigmas": ["<BasicScheduler connected to the shifted H3 model>", 0],
+      "split_step": 4,
+      "seed": 123456,
+      "cfg": 1.0,
+      "upscale_and_refine": true,
+      "clip": ["<H3 Qwen CLIP loader node id>", 0],
+      "video_vae": ["<H3 video VAE loader node id>", 0],
+      "audio_vae": ["<H3 audio VAE loader node id>", 0],
+      "upscale_model": ["<MiniMax H3 latent upscaler loader node id>", 0],
+      "upscale_width": 2560,
+      "upscale_height": 1440,
+      "ic_lora": "open_h3_refiner/Open-H3-Regenerate-2K-IC/lora/open_h3_regenerate_2k_ic_lora.safetensors",
+      "hyperflow_lora": "open_h3_refiner/Open-H3-Regenerate-2K-IC/lora/minimax_h3_hyperflow_8step_v1.0.safetensors",
+      "lms_lora": "open_h3_refiner/Open-H3-Regenerate-2K-IC/lora/minimax_h3_lms_v1.0_r64.safetensors",
+      "strength_ic": 1.0,
+      "strength_lms": 1.0,
+      "additional_ic_acceleration": "Published recipe — HyperFlow",
+      "refinement_sigma_schedule": "Built-in IC — 3 steps",
+      "refine_seed": -1,
+      "refine_prompt": "",
+      "silence_path": "/absolute/path/to/silence_audio_124f.safetensors",
+      "timestep_source": "",
+      "timestep_cache": "/absolute/path/to/h3-ic-time-cache",
+      "canonical_basis_path": ""
+    }
+  }
+}
