@@ -16,11 +16,12 @@ Set upscale_and_refine to true and also connect:
 - clip: the H3 Qwen text/vision encoder used for the reference prompt.
 - video_vae: the H3 video VAE used to decode the draft into IC reference frames.
 - upscale_model: the learned H3 latent upscaler.
-- silence_path: select the official silent-audio latent from its dropdown.
+- audio_mode: choose Silence (the default) or Original draft audio.
+- silence_path: select the silent-audio latent file used only in Silence mode.
 - ic_lora and lms_lora: select the IC and LMS adapters from their dropdowns.
 - hyperflow_lora, timestep_cache, and usually timestep_source when Published recipe — HyperFlow is selected.
 
-The optional audio_vae is used only if the official silent latent is shorter than the audio latent being refined. The official asset is BF16 audio_latents with shape [2, 32, 207]; the node converts that layout for native H3 and truncates it to the draft duration. Longer silence is encoded through the connected audio VAE. The draft soundtrack is not replaced by this silent conditioning.
+In Silence mode, silence_path supplies silent audio as refinement context. The official asset is BF16 audio_latents with shape [2, 32, 207]; the node converts that layout for native H3 and truncates it to the draft duration. If longer silence is needed, the connected audio_vae encodes it. Original draft audio mode uses a protected copy of the draft audio as context and does not use a silence file or audio VAE. Both modes preserve the original soundtrack unchanged.
 
 For a first wiring check, connect original_latent to the normal H3 decode/save path and keep upscaled_latent separate. The repository's VAE Decode VTS (Fast H3) wraps the optional Open-H3-Regenerate fast decoder and supports the VTS tensor or disk-image output modes. The separate decoder package must be installed and enabled for that node.
 
@@ -32,7 +33,7 @@ refinement_sigma_schedule selects one of three modes:
 - Built-in IC — 4 steps (up4): the published four-step schedule.
 - Custom — SIGMAS input: uses the connected refine_sigmas; step count is its length minus one. Custom values must be finite, positive evaluated sigmas. Other computable schedules are experimental and may reduce quality.
 
-Refinement uses Euler sampling at CFG 1. The native H3 video and audio time shifts are both set to 12. The silent audio is internal IC conditioning only; the original soundtrack remains in the output unchanged. refine_seed defaults to -1, which reuses the draft seed. refine_prompt adds optional scene detail to the automatic IC instruction. upscale_width and upscale_height are output dimensions in pixels and must be positive multiples of 32.
+Refinement uses Euler sampling at CFG 1. The native H3 video and audio time shifts are both set to 12. In either audio_mode, the original draft soundtrack remains unchanged during sampling and in both outputs; the selected mode controls refinement context. Lip-sync quality has not been validated. refine_seed defaults to -1, which reuses the draft seed. refine_prompt adds optional scene detail to the automatic IC instruction. upscale_width and upscale_height are output dimensions in pixels and must be positive multiples of 32.
 
 additional_ic_acceleration controls the HyperFlow choice. Published recipe — HyperFlow applies the HyperFlow LoRA and its prepared timestep projections. No additional HyperFlow — experimental skips both. A Turbo checkpoint may still contain baked acceleration; selecting the experimental mode does not remove baked Turbo. Compare both options on the model in use. The published option can also be useful with Turbo models.
 
@@ -46,7 +47,7 @@ The file dropdowns list files and folders relative to registered ComfyUI model f
 - models/h3_ic/reference/  — prepared reference pack or index for generating timestep data; select its filename in timestep_source.
 - models/h3_ic/timesteps/  — prepared cache directories; select the directory name in timestep_cache.
 
-The dropdown defaults are silence_audio_124f.safetensors for silence_path, default for timestep_cache when that cache folder exists, Auto for timestep_source, and Auto for canonical_basis_path. The IC, HyperFlow and LMS adapter dropdowns default to their official files when available; otherwise their value is None. Auto for timestep_source uses a matching prepared cache and needs no reference pack when that cache is complete. Select a reference pack to prepare or refresh cache data. Keep the source pack while preparing; it can be removed after the cache is complete. Built-in schedules can be prepared together with --schedule both. Custom sigma schedules need a cache prepared for the exact sigma values.
+audio_mode defaults to Silence. The silence_path dropdown defaults to silence_audio_124f.safetensors; that file is used only in Silence mode. Other dropdown defaults are default for timestep_cache when that cache folder exists, Auto for timestep_source, and Auto for canonical_basis_path. The IC, HyperFlow and LMS adapter dropdowns default to their official files when available; otherwise their value is None. Auto for timestep_source uses a matching prepared cache and needs no reference pack when that cache is complete. Select a reference pack to prepare or refresh cache data. Keep the source pack while preparing; it can be removed after the cache is complete. Built-in schedules can be prepared together with --schedule both. Custom sigma schedules need a cache prepared for the exact sigma values.
 
 Use individual files from the official model repositories; do not download a whole repository just to install these assets.
 
@@ -79,7 +80,7 @@ FFN adapter updates are processed in 4,096-row chunks to bound temporary activat
 
 - IC refinement requires batch size one and an H3 model with native reference conditioning. The vision/text embedding is run through the native H3 token refiner before sampling.
 - The public IC recipe was designed around a 124-frame reference. Longer clips are attempted in full and produce a warning; the node does not truncate the context. Longer-context quality and memory use are not established.
-- The supplied silence latent covers up to 207 audio latent steps. Longer clips need a connected audio VAE to encode more silence.
+- In Silence mode, the supplied silence latent covers up to 207 audio latent steps; longer clips need a connected audio VAE to encode more silence. Original draft audio mode uses neither. Lip-sync quality is untested.
 - IC, HyperFlow and LMS are separate adapters. Setting one strength to zero affects only that adapter, subject to the HyperFlow mode choice above.
 - Without the required IC assets or a matching HyperFlow cache, enabled refinement fails with a clear error. There is no fake fallback. Disable upscale_and_refine to run only the unchanged two-stage draft path.
 - The node executes the draft and refinement together. Changing its IC inputs or settings reruns the draft on the next execution.
