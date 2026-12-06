@@ -56,7 +56,10 @@ class Socket:
             return
         self.data.extend(data)
         if len(self.data)==self.header['bytes']:
-            with Image.open(io.BytesIO(self.data)) as image:
+            source = (Image.frombytes('RGBA' if self.setup['channels'] == 4 else 'RGB',
+                        (self.setup['width'], self.setup['height']), bytes(self.data))
+                      if self.setup.get('input_format') == 'raw' else Image.open(io.BytesIO(self.data)))
+            with source as image:
                 self.frames.append(image.copy())
                 if self.fail_recovery and len(self.frames)==2:
                     self.messages.put(json.dumps(dict(type='error',message='worker died',code='NEURAL_WORKER_RESTARTED'))); return
@@ -86,6 +89,57 @@ class TemporalNodeTests(unittest.TestCase):
         params=dict(enable_scaling=False,nr_passes=2,shimmer_suppression=.6)
         params.update(kwargs)
         return self.node.enhance(self.images,**params)[0]
+    def test_raw_upload_negotiation_and_pixels(self):
+        original_save = Image.Image.save
+        def guarded_save(image, *args, **kwargs):
+            if module.threading.current_thread().name.startswith('vts-temporal-raw'):
+                raise AssertionError('raw upload must not encode PNG')
+            return original_save(image, *args, **kwargs)
+        class CaptureSocket(Socket):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.payloads = []
+            def send(self, data):
+                result = super().send(data)
+                if isinstance(data, bytes) and len(self.data) == self.header['bytes']:
+                    self.payloads.append(bytes(self.data))
+                return result
+        images = self.images
+        for channels in (3, 4):
+            with self.subTest(channels=channels):
+                self.images = images[..., :channels]
+                Socket.ready_fields = {'input_format': 'raw'}
+                with patch.object(module, 'connect', CaptureSocket), patch.object(Image.Image, 'save', guarded_save):
+                    self.run_node(_upload_format='Uncompressed', _png_encode_workers=1)
+                connection = CaptureSocket.instances[-1]
+                self.assertEqual(connection.setup['input_format'], 'raw')
+                expected = [(frame * 255).round().byte().numpy().tobytes() for frame in self.images]
+                self.assertEqual(connection.payloads, expected)
+                self.assertTrue(all(len(frame) == 96 * 128 * channels for frame in connection.payloads))
+        Socket.ready_fields = {}
+        with self.assertRaisesRegex(ValueError, 'does not support uncompressed'):
+            self.run_node(_upload_format='Uncompressed')
+        self.assertEqual(Socket.instances[-1].frames, [])
+        class RejectSocket(Socket):
+            def send(self, data):
+                if isinstance(data, str) and json.loads(data).get('version') in (1, 2):
+                    self.messages.put(json.dumps(dict(type='error', message='Unknown sequence settings. input_format')))
+                    return
+                return super().send(data)
+        with patch.object(module, 'connect', RejectSocket), self.assertRaisesRegex(ValueError, 'rejected uncompressed upload'):
+            self.run_node(_upload_format='Uncompressed')
+        self.assertEqual(RejectSocket.instances[-1].frames, [])
+        class BackendFailureSocket(Socket):
+            def send(self, data):
+                if isinstance(data, str) and json.loads(data).get('version') in (1, 2):
+                    self.messages.put(json.dumps(dict(type='error', message='GPU unavailable')))
+                    return
+                return super().send(data)
+        with patch.object(module, 'connect', BackendFailureSocket), self.assertRaisesRegex(module.MerserkStartupError, 'GPU unavailable'):
+            self.run_node(_upload_format='Uncompressed')
+        self.run_node()
+        self.assertNotIn('input_format', Socket.instances[-1].setup)
+
     def test_upload_summary_streamed_counts_bytes_and_credits(self):
         class MeasuringSocket(Socket):
             def __init__(self, *args, **kwargs):
@@ -578,7 +632,10 @@ class DirectSocket(Socket):
             return super().send(data)
         self.data.extend(data)
         if len(self.data) == self.header['bytes']:
-            with Image.open(io.BytesIO(self.data)) as image:
+            source = (Image.frombytes('RGBA' if self.setup['channels'] == 4 else 'RGB',
+                        (self.setup['width'], self.setup['height']), bytes(self.data))
+                      if self.setup.get('input_format') == 'raw' else Image.open(io.BytesIO(self.data)))
+            with source as image:
                 self.frames.append(image.copy())
                 for _ in range(1 if self.header['index'] == 0 else self.multiplier):
                     ordinal = self.sent

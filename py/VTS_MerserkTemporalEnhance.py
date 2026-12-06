@@ -239,7 +239,10 @@ class VTSMerserkTemporalEnhance(ScaleToMinDimensions):
                 start_sequence=0, num_workers=1, webp_lossless=True,
                 _frame_observer=None, _enhanced_output=False, _direct_disk_write=False,
                 _direct_tail_indices=None, gpu_stabilization=False, frame_limit=10,
-                gpu_interpolation_motion=False, _downscale_after_merserk=False, _png_encode_workers=3):
+                gpu_interpolation_motion=False, _downscale_after_merserk=False, _png_encode_workers=3, _upload_format="PNG"):
+        if _upload_format not in ("PNG", "Uncompressed"):
+            raise ValueError("Unknown Merserk upload format.")
+        raw_upload = _upload_format == "Uncompressed"
         if isinstance(_png_encode_workers, bool) or not isinstance(_png_encode_workers, int) or _png_encode_workers < 1:
             raise ValueError('Merserk PNG encode workers must be a positive integer.')
         if isinstance(frame_limit, bool) or not isinstance(frame_limit, int) or frame_limit < 0:
@@ -443,6 +446,8 @@ class VTSMerserkTemporalEnhance(ScaleToMinDimensions):
                     target_height=th, channels=channels, frame_count=count, enable_neural_rendering=enable_neural_rendering,
                     vsr_quality={'Low':1,'Medium':2,'High':3,'Ultra':4}[vsr_quality],
                     parameters=parameters, timeout_seconds=timeout_seconds, frame_limit=frame_limit)
+                if raw_upload:
+                    setup['input_format'] = 'raw'
                 if late_downscale:
                     setup.update(downscale_after_merserk=True, downscale_crop=crop)
                 if gpu_stabilization and enable_neural_rendering:
@@ -457,12 +462,18 @@ class VTSMerserkTemporalEnhance(ScaleToMinDimensions):
                      ThreadPoolExecutor(max_workers=1, thread_name_prefix='vts-temporal-upload') as loader:
                     try:
                         ready = self._ready(socket, timeout_seconds)
+                    except MerserkStartupError as exc:
+                        if raw_upload and isinstance(exc.__cause__, MerserkServerError) and str(exc.__cause__.message).startswith('Unknown sequence settings.'):
+                            raise ValueError('Merserk rejected uncompressed upload setup; update the server: ' + str(exc)) from exc
+                        raise
                     except TimeoutError as exc:
                         raise MerserkStartupTimeout('Merserk did not become ready before upload.') from exc
                     except (OSError, ConnectionClosed) as exc:
                         raise MerserkStartupError('Merserk did not become ready before upload.') from exc
                     expected = dict(type='ready',version=3 if direct_active else setup['version'],output_count=output_count,
                                     width=tw,height=th,channels=channels,chunk_bytes=CHUNK_BYTES)
+                    if raw_upload and ready.get('input_format') != 'raw':
+                        raise ValueError('Merserk server does not support uncompressed uploads; update the server.')
                     if late_downscale and ready.get('downscale_after_merserk') is not True:
                         raise ValueError('Merserk server does not support downscaling after processing; update the server.')
                     if any(ready.get(k) != v for k,v in expected.items()) or (direct_active and ready.get('direct_output') is not True):
@@ -517,7 +528,8 @@ class VTSMerserkTemporalEnhance(ScaleToMinDimensions):
                         first_frame = 0.0
                         stats_lock = threading.Lock()
                         ready_frames = ready_bytes = peak_ready_frames = peak_ready_bytes = 0
-                        pending_png = deque()
+                        pending_frames = deque()
+                        payload_kind = 'raw' if raw_upload else 'png'
 
                         def record(stage, start):
                             elapsed = time.monotonic() - start
@@ -530,33 +542,38 @@ class VTSMerserkTemporalEnhance(ScaleToMinDimensions):
                             stage_start = time.monotonic()
                             image = prepare(index)
                             record('prepare', stage_start)
-                            with image, io.BytesIO() as buffer:
+                            with image:
                                 stage_start = time.monotonic()
-                                image.save(buffer, format='PNG', compress_level=1)
-                                png = buffer.getvalue()
+                                if raw_upload:
+                                    frame_bytes = image.tobytes()
+                                else:
+                                    with io.BytesIO() as buffer:
+                                        image.save(buffer, format='PNG', compress_level=1)
+                                        frame_bytes = buffer.getvalue()
                                 record('png', stage_start)
                             # Account before publishing the future so the peak includes
                             # concurrent completions, but excludes the sender's frame.
                             with stats_lock:
                                 ready_frames += 1
-                                ready_bytes += len(png)
+                                ready_bytes += len(frame_bytes)
                                 peak_ready_frames = max(peak_ready_frames, ready_frames)
                                 peak_ready_bytes = max(peak_ready_bytes, ready_bytes)
-                            return png
+                            return frame_bytes
 
                         def check_failures():
-                            for future in pending_png:
+                            for future in pending_frames:
                                 if future.done() and not future.cancelled():
                                     error = future.exception()
                                     if error is not None:
                                         raise error
 
                         try:
-                            # Bound lookahead to the configured parallel encoder count.
-                            with ThreadPoolExecutor(max_workers=_png_encode_workers, thread_name_prefix='vts-temporal-png') as encoders:
+                            # Raw preparation is bounded independently of the PNG encoder setting.
+                            worker_count = 2 if raw_upload else _png_encode_workers
+                            with ThreadPoolExecutor(max_workers=worker_count, thread_name_prefix='vts-temporal-raw' if raw_upload else 'vts-temporal-png') as encoders:
                                 next_index = 0
-                                while next_index < min(count, _png_encode_workers):
-                                    pending_png.append(encoders.submit(encode, next_index))
+                                while next_index < min(count, worker_count):
+                                    pending_frames.append(encoders.submit(encode, next_index))
                                     next_index += 1
                                 try:
                                     for index in range(count):
@@ -565,7 +582,7 @@ class VTSMerserkTemporalEnhance(ScaleToMinDimensions):
                                             if stopped.is_set(): return
                                             check_failures()
                                             try:
-                                                png = pending_png[0].result(timeout=.25)
+                                                frame_bytes = pending_frames[0].result(timeout=.25)
                                                 break
                                             except FutureTimeout:
                                                 continue
@@ -581,48 +598,50 @@ class VTSMerserkTemporalEnhance(ScaleToMinDimensions):
                                         check_failures()
                                         # A frame waiting for credit still occupies its
                                         # reservation; replace it only when sending.
-                                        pending_png.popleft()
+                                        pending_frames.popleft()
                                         with stats_lock:
                                             ready_frames -= 1
-                                            ready_bytes -= len(png)
+                                            ready_bytes -= len(frame_bytes)
                                         if next_index < count:
-                                            pending_png.append(encoders.submit(encode, next_index))
+                                            pending_frames.append(encoders.submit(encode, next_index))
                                             next_index += 1
                                         stage_start = time.monotonic()
-                                        socket.send(json.dumps(dict(type='frame',index=index,bytes=len(png))))
-                                        for offset in range(0,len(png),CHUNK_BYTES):
+                                        socket.send(json.dumps(dict(type='frame',index=index,bytes=len(frame_bytes))))
+                                        for offset in range(0,len(frame_bytes),CHUNK_BYTES):
                                             if stopped.is_set(): return
-                                            socket.send(png[offset:offset+CHUNK_BYTES])
+                                            socket.send(frame_bytes[offset:offset+CHUNK_BYTES])
                                         record('send', stage_start)
-                                        total_bytes += len(png)
+                                        total_bytes += len(frame_bytes)
                                         if index == 0:
                                             first_frame = time.monotonic() - started
-                                        del png
+                                        del frame_bytes
                                 finally:
-                                    for future in pending_png:
+                                    for future in pending_frames:
                                         future.cancel()
-                                    pending_png.clear()
+                                    pending_frames.clear()
                             if stopped.is_set(): return
                             end_start = time.monotonic()
                             socket.send(json.dumps(dict(type='end')))
                             end_elapsed = time.monotonic() - end_start
                             elapsed = time.monotonic() - started
                             # Worker totals sum concurrent work; send time includes socket backpressure.
-                            LOG.info('Merserk upload complete: mode=%s frame_limit=%d frames=%d bytes=%d '
+                            LOG.info('Merserk upload complete: mode=%s frame_limit=%d frames=%d bytes=%d format=%s '
                                      'elapsed_s=%.3f MiB_per_s=%.3f setup_ready_s=%.3f first_frame_s=%.3f '
                                      'credit_count=%d credit_total_s=%.3f credit_max_s=%.3f '
                                      'prepare_total_s=%.3f prepare_max_s=%.3f '
-                                     'png_total_s=%.3f png_max_s=%.3f '
-                                     'next_png_wait_total_s=%.3f next_png_wait_max_s=%.3f '
+                                     '%s_total_s=%.3f %s_max_s=%.3f '
+                                     'next_%s_wait_total_s=%.3f next_%s_wait_max_s=%.3f '
                                      'peak_ready_frames=%d peak_ready_bytes=%d '
                                      'send_total_s=%.3f send_max_s=%.3f end_send_s=%.3f '
-                                     '(prepare/png totals are worker-seconds; send time includes socket buffering/backpressure)',
-                                     'direct' if direct_active else 'streamed', frame_limit, count, total_bytes,
+                                     '(prepare/%s totals are worker-seconds; send time includes socket buffering/backpressure)',
+                                     'direct' if direct_active else 'streamed', frame_limit, count, total_bytes, _upload_format,
                                      elapsed, total_bytes / (1024 * 1024) / elapsed if elapsed else 0.0,
                                      setup_elapsed, first_frame, credit_count, totals['credit'], maxima['credit'],
-                                     totals['prepare'], maxima['prepare'], totals['png'], maxima['png'],
-                                     totals['next_png_wait'], maxima['next_png_wait'], peak_ready_frames, peak_ready_bytes,
-                                     totals['send'], maxima['send'], end_elapsed)
+                                     totals['prepare'], maxima['prepare'], payload_kind, totals['png'],
+                                     payload_kind, maxima['png'],
+                                     payload_kind, totals['next_png_wait'],
+                                     payload_kind, maxima['next_png_wait'], peak_ready_frames, peak_ready_bytes,
+                                     totals['send'], maxima['send'], end_elapsed, payload_kind)
                         except BaseException as exc:
                             # Publish the cause before waking a receiver blocked on the socket.
                             upload_failure.append(exc)

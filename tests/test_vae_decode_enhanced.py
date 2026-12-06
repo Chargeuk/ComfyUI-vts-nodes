@@ -65,7 +65,7 @@ class EnhancedTests(unittest.TestCase):
         self.assertEqual(optional['merserk_direct_disk_write'][1]['default'], False)
         self.assertEqual(optional['merserk_gpu_stabilization'][1]['default'], False)
         self.assertEqual(optional['merserk_gpu_interpolation_motion'][1]['default'], False)
-        self.assertEqual(list(optional)[-6:], ['merserk_gpu_stabilization', 'merserk_frame_limit', 'merserk_gpu_interpolation_motion', 'settings', 'merserk_downscaling', 'merserk_png_encode_workers'])
+        self.assertEqual(list(optional)[-7:], ['merserk_gpu_stabilization', 'merserk_frame_limit', 'merserk_gpu_interpolation_motion', 'settings', 'merserk_downscaling', 'merserk_png_encode_workers', 'merserk_upload_format'])
         self.assertEqual(optional['merserk_downscaling'][0], ['Downscale Before Send', 'Downscale After Merserk'])
         self.assertEqual(optional['merserk_png_encode_workers'], ('INT', {'default': 2, 'min': 1, 'step': 1, 'tooltip': 'Concurrent PNG encoders for Merserk uploads.'}))
         self.assertEqual(optional['merserk_frame_limit'][1]['default'], 10)
@@ -84,9 +84,12 @@ class EnhancedTests(unittest.TestCase):
             schema = settings_node.INPUT_TYPES()
             specs = {**schema['required'], **schema['optional']}
             self.assertEqual(set(specs), set(NODE.SHARED_SETTINGS))
-            self.assertEqual(list(specs)[-1], 'merserk_png_encode_workers')
+            self.assertEqual(list(specs)[-2:], ['merserk_png_encode_workers', 'merserk_upload_format'])
+            self.assertEqual(specs['merserk_upload_format'][0], ['PNG', 'Uncompressed'])
             self.assertEqual(specs['merserk_downscaling'][1]['default'], 'Downscale Before Send')
             old_bundle = settings_node.build()[0]
+            del old_bundle['merserk_upload_format']
+            self.assertEqual(NODE._effective_settings({'merserk_upload_format': 'Uncompressed'}, old_bundle)['merserk_upload_format'], 'PNG')
             del old_bundle['merserk_png_encode_workers']
             self.assertEqual(NODE._effective_settings({'merserk_png_encode_workers': 8}, old_bundle)['merserk_png_encode_workers'], 2)
             del old_bundle['merserk_downscaling']
@@ -110,7 +113,7 @@ class EnhancedTests(unittest.TestCase):
                                           merserk_sizing_mode='None', merserk_nr_style='Default',
                                           merserk_interpolation_multiplier=1, quality=101,
                                           merserk_server_url='http://master:7865',
-                                          latent_device_policy='CPU', latent_device='cpu', merserk_png_encode_workers=2049)
+                                          latent_device_policy='CPU', latent_device='cpu', merserk_png_encode_workers=2049, merserk_upload_format='Uncompressed')
         seen = []
         def enhance(images, **options):
             seen.append(options)
@@ -126,6 +129,7 @@ class EnhancedTests(unittest.TestCase):
                 self.assertEqual(result[3], bundle)
         self.assertEqual(len(seen), 2)
         self.assertTrue(all(item['_png_encode_workers'] == 2049 for item in seen))
+        self.assertTrue(all(item['_upload_format'] == 'Uncompressed' for item in seen))
         self.assertTrue(all(item['server_url'] == 'http://master:7865' for item in seen))
         self.assertTrue(all(not item['enable_scaling'] and item['enable_neural_rendering'] for item in seen))
         self.assertTrue(all(not item['enable_frame_interpolation'] for item in seen))

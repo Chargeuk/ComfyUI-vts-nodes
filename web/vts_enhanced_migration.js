@@ -44,7 +44,9 @@ app.registerExtension({
             const motion = index("merserk_gpu_interpolation_motion");
             const downscaling = index("merserk_downscaling");
             const workers = index("merserk_png_encode_workers");
-            const beforeWorkers = workers === widgets.length - 1 ? workers : widgets.length;
+            const uploadFormat = index("merserk_upload_format");
+            const beforeUpload = uploadFormat === widgets.length - 1 ? uploadFormat : widgets.length;
+            const beforeWorkers = workers === beforeUpload - 1 ? workers : beforeUpload;
             const suffixLength = downscaling === beforeWorkers - 1 ? downscaling : beforeWorkers;
             const beforeMotion = motion === suffixLength - 1 ? motion : suffixLength;
             const suffixEnd = limit === beforeMotion - 1 ? limit : beforeMotion;
@@ -53,7 +55,7 @@ app.registerExtension({
                     || policy <= sizing || device !== policy + 1 || device !== oldWidgetCount - 1
                     || (values.length !== oldWidgetCount - 1 && values.length !== oldWidgetCount
                         && values.length !== suffixEnd && values.length !== beforeMotion && values.length !== suffixLength
-                        && values.length !== beforeWorkers && values.length !== widgets.length)) return result;
+                        && values.length !== beforeWorkers && values.length !== beforeUpload && values.length !== widgets.length)) return result;
             const linked = name => (info.inputs ?? []).some(input =>
                 (input.name === name || input.widget?.name === name) && input.link != null);
             if (typeof values[direct] === "boolean"
