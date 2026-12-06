@@ -1,3 +1,5 @@
+import logging
+import math
 import os
 import sys
 
@@ -27,6 +29,46 @@ def _av_samples(latent):
     if not isinstance(video, torch.Tensor) or not isinstance(audio, torch.Tensor) or video.ndim != 5 or audio.ndim != 4 or video.shape[0] != audio.shape[0]:
         raise ValueError('Split Sampler VTS requires matching-batch H3 video [B,C,T,H,W] and audio [B,C,H,T] tensors.')
     return samples
+
+
+def _negative_guide_is_active(model, sampler, cfg):
+    if not math.isclose(cfg, 1.0) or getattr(model, 'model_options', {}).get('disable_cfg1_optimization', False):
+        return True
+    fn = getattr(sampler, 'sampler_function', None)
+    module, name = getattr(fn, '__module__', ''), getattr(fn, '__name__', '')
+    if module == k_diffusion_sampling.__name__:
+        if name.endswith('_cfg_pp'):
+            return True
+        if name in ('sample_res_multistep', 'sample_gradient_estimation'):
+            return bool(getattr(sampler, 'extra_options', {}).get('cfg_pp', False))
+    return module == 'comfy_extras.nodes_advanced_samplers' and name == 'sample_euler_pp'
+
+
+def _check_refine_guides(conditioning, branch, source, target_hw, active=True):
+    for entry_index, entry in enumerate(conditioning or ()):
+        if not isinstance(entry, (list, tuple)) or len(entry) < 2 or not isinstance(entry[1], dict):
+            continue
+        for guide_index, guide in enumerate(entry[1].get('minimax_keyframes', ()) or ()):
+            if not isinstance(guide, dict) or guide.get('latent') is None:
+                continue
+            visual = guide['latent']
+            if not isinstance(visual, torch.Tensor) or visual.ndim != 5:
+                continue  # Native conditioning validation handles malformed latents.
+            actual = tuple(visual.shape[-2:])
+            if actual == target_hw:
+                continue
+            frame = guide.get('resolved_frame_index')
+            frame_info = f', resolved_frame_index={frame}' if type(frame) in (int, float) else ''
+            kind = 'image' if visual.shape[2] == 1 else 'video'
+            detail = (f'Split Sampler VTS refinement {branch} conditioning ({source}), entry {entry_index}, '
+                      f'{kind} keyframe/guide {guide_index}{frame_info}: latent H×W {actual[0]}×{actual[1]} '
+                      f'does not match the upscaled target grid {target_hw[0]}×{target_hw[1]}. '
+                      f'Re-encode the visual guide for the actual upscale resolution and connect '
+                      f'the corresponding refine_{branch} input.')
+            if active:
+                logging.error(detail)
+                raise ValueError(detail)
+            logging.warning('%s The negative branch appears inactive at CFG 1, but a sampler or patch may enable it.', detail)
 
 
 def _sample(model, latent, sampler, sigmas, seed, cfg, positive, negative, set_stage=None, split_step=None, video_only=False):
@@ -135,11 +177,23 @@ class VTSMiniMaxH3SplitSampler:
             refine_sigmas = BasicScheduler.execute(model, refine_scheduler, refine_steps, refine_denoise)[0]
         if refine_sigmas.ndim != 1 or len(refine_sigmas) < 2:
             raise ValueError('Split Sampler VTS refinement sigmas must contain at least one step.')
+        selected_positive = positive if refine_positive is None else refine_positive
+        selected_negative = negative if refine_negative is None else refine_negative
+        selected_sampler = sampler if refine_sampler is None else refine_sampler
+        selected_cfg = cfg if refine_cfg == -1 else refine_cfg
+        video = _av_samples(out).tensors[0]
+        # Native H3 PackedLayout uses the target padded to a 2×2 latent grid;
+        # keyframe latents are patchified directly without that padding.
+        target_hw = tuple((size + 1) // 2 * 2 for size in video.shape[-2:])
+        _check_refine_guides(selected_positive, 'positive',
+                             'inherited draft positive' if refine_positive is None else 'refine_positive', target_hw)
+        _check_refine_guides(selected_negative, 'negative',
+                             'inherited draft negative' if refine_negative is None else 'refine_negative', target_hw,
+                             _negative_guide_is_active(model, selected_sampler, selected_cfg))
         refine_model, _ = prepare_stage_loras(model, refine_lora_stack)
-        out = _sample(refine_model, out, refine_sampler if refine_sampler is not None else sampler, refine_sigmas,
-                      seed if refine_seed == -1 else refine_seed, cfg if refine_cfg == -1 else refine_cfg,
-                      positive if refine_positive is None else refine_positive,
-                      negative if refine_negative is None else refine_negative, video_only=True)
+        out = _sample(refine_model, out, selected_sampler, refine_sigmas,
+                      seed if refine_seed == -1 else refine_seed, selected_cfg,
+                      selected_positive, selected_negative, video_only=True)
         return (original, out)
 
 
