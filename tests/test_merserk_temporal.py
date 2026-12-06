@@ -753,7 +753,7 @@ class ParallelUploadTests(unittest.TestCase):
                         self.assertIn('prepare/png totals are worker-seconds', line)
                         self.assertIn('peak_ready_frames=', line)
 
-    def test_credit_wait_reserves_only_three_lookahead_frames(self):
+    def test_credit_wait_reserves_configured_lookahead_frames(self):
         original_save = Image.Image.save
         completed = []
         full = module.threading.Event()
@@ -765,14 +765,16 @@ class ParallelUploadTests(unittest.TestCase):
                     completed.append(image.getpixel((0, 0))[0])
             return result
         finished_count = [0]
+        encoder_workers = []
         class ObservedExecutor(module.ThreadPoolExecutor):
             def submit(self, fn, *args, **kwargs):
                 future = super().submit(fn, *args, **kwargs)
                 if self._thread_name_prefix == 'vts-temporal-png':
+                    encoder_workers.append(self._max_workers)
                     def finished(_):
                         with lock:
                             finished_count[0] += 1
-                            if finished_count[0] == 4: full.set()
+                            if finished_count[0] == 3: full.set()
                     future.add_done_callback(finished)
                 return future
         class GatedSocket(Socket):
@@ -787,13 +789,14 @@ class ParallelUploadTests(unittest.TestCase):
                 self.ready_read = True
                 return super().recv(timeout)
         with patch.object(Image.Image, 'save', save), patch.object(module, 'connect', GatedSocket),              patch.object(module, 'ThreadPoolExecutor', ObservedExecutor), patch.object(module.LOG, 'info') as info:
-            self.node.enhance(self.images, enable_scaling=False, frame_limit=1)
-        # Frame 0 was sent; frames 1-3 occupy the lookahead slots,
+            self.node.enhance(self.images, enable_scaling=False, frame_limit=1, _png_encode_workers=2)
+        # Frame 0 was sent; frames 1-2 occupy the lookahead slots,
         # including the next frame while it waits for credit.
-        self.assertEqual(sorted(GatedSocket.instances[-1].observed), [0, 1, 2, 3])
+        self.assertEqual(set(encoder_workers), {2})
+        self.assertEqual(sorted(GatedSocket.instances[-1].observed), [0, 1, 2])
         summary = next(c.args for c in info.call_args_list if c.args[0].startswith('Merserk upload complete:'))
         line = summary[0] % summary[1:]
-        self.assertIn('peak_ready_frames=3', line)
+        self.assertIn('peak_ready_frames=2', line)
         self.assertNotIn('peak_ready_bytes=0', line)
 
     def test_later_worker_failure_drains_and_never_completes(self):

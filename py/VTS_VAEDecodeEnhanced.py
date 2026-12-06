@@ -249,6 +249,7 @@ class VTS_VAEDecodeEnhanced(VTS_VAEDecodeTiled):
         options['gpu_stabilization'] = kwargs.pop('merserk_gpu_stabilization', False)
         options['gpu_interpolation_motion'] = kwargs.pop('merserk_gpu_interpolation_motion', False)
         options['frame_limit'] = kwargs.pop('merserk_frame_limit', 10)
+        options['_png_encode_workers'] = kwargs.pop('merserk_png_encode_workers', 2)
         multiplier = int(options.pop('interpolation_multiplier', 1))
         if multiplier not in (1, 2, 3, 4, 8):
             raise ValueError('Merserk interpolation multiplier must be 1, 2, 3, 4 or 8.')
@@ -484,6 +485,8 @@ def _inputs_with_gpu_stabilization(cls):
     inputs['optional']['merserk_downscaling'] = (['Downscale Before Send', 'Downscale After Merserk'], {
         'default': 'Downscale Before Send', 'display_name': 'Downscaling',
         'tooltip': 'Before Send keeps the existing resize and crop behavior. After Merserk sends the full frame and applies resize and crop after processing when either target axis shrinks, including mixed shrink and enlargement.'})
+    inputs['optional']['merserk_png_encode_workers'] = ('INT', {
+        'default': 2, 'min': 1, 'step': 1, 'tooltip': 'Concurrent PNG encoders for Merserk uploads.'})
     return inputs
 VTS_VAEDecodeEnhanced.INPUT_TYPES = _inputs_with_gpu_stabilization
 
@@ -503,6 +506,7 @@ SHARED_SETTINGS = (
     'merserk_divisible_by', 'merserk_crop', 'merserk_scale_type', 'merserk_vsr_quality',
     'merserk_interpolation_multiplier', 'merserk_gpu_stabilization',
     'merserk_frame_limit', 'merserk_gpu_interpolation_motion', 'merserk_downscaling',
+    'merserk_png_encode_workers',
 )
 
 
@@ -518,18 +522,23 @@ def _effective_settings(local, linked=None):
                 for key, spec in specs.items()}
     defaults.update({key: local[key] for key in SHARED_SETTINGS if key in local})
     if linked is not None:
-        if not isinstance(linked, dict) or set(linked) not in (set(SHARED_SETTINGS), set(SHARED_SETTINGS) - {'merserk_downscaling'}):
+        legacy_optional = {'merserk_downscaling', 'merserk_png_encode_workers'}
+        if not isinstance(linked, dict) or not (set(SHARED_SETTINGS) - legacy_optional <= set(linked) <= set(SHARED_SETTINGS)):
             raise ValueError('Invalid VAE Decode VTS (Enhanced) settings bundle.')
         defaults.update(linked)
-        if 'merserk_downscaling' not in linked:
-            defaults['merserk_downscaling'] = 'Downscale Before Send'
+        # Missing newer fields use their schema defaults, not local values.
+        for key in legacy_optional - set(linked):
+            defaults[key] = specs[key][1]['default']
     return defaults
 
 
 class VTS_VAEDecodeEnhancedSettings:
     @classmethod
     def INPUT_TYPES(cls):
-        return {'required': _shared_specs()}
+        specs = _shared_specs()
+        # Older API workflows omit the newly added control.
+        workers = specs.pop('merserk_png_encode_workers')
+        return {'required': specs, 'optional': {'merserk_png_encode_workers': workers}}
 
     RETURN_TYPES = ('VTS_VAE_DECODE_ENHANCED_SETTINGS',)
     RETURN_NAMES = ('settings',)

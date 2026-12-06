@@ -27,14 +27,14 @@ vm.runInNewContext(source, {app: {registerExtension(value) { extension = value; 
         ["merserk_vsr_quality","Ultra"], ["merserk_interpolation_multiplier",2], ["merserk_webp_lossless",true],
         ["merserk_num_workers",1], ["context_return_type","DiskLatent"], ["context_output_dir","./saved/context"],
         ["context_prefix","context"], ["context_start_sequence",12], ["context_compression_level",7],
-        ["latent_device_policy","Original"], ["latent_device","cpu"], ["merserk_gpu_stabilization",false], ["merserk_frame_limit",10], ["merserk_gpu_interpolation_motion",false], ["merserk_downscaling","Downscale Before Send"],
+        ["latent_device_policy","Original"], ["latent_device","cpu"], ["merserk_gpu_stabilization",false], ["merserk_frame_limit",10], ["merserk_gpu_interpolation_motion",false], ["merserk_downscaling","Downscale Before Send"], ["merserk_png_encode_workers",2],
     ];
-    assert.equal(entries.length, 60);
+    assert.equal(entries.length, 61);
     assert.equal(entries[21][0], "merserk_direct_disk_write");
     assert.equal(entries[39][0], "merserk_sizing_mode");
     assert.equal(entries[54][0], "latent_device_policy");
     function Node() {
-        this.widgets = entries.map(([name, value]) => ({name, value}));
+        this.widgets = entries.map(([name, value]) => ({name, value, options: {max: 2048}}));
         this.inputs = [];
         this.onNodeCreated();
     }
@@ -42,8 +42,13 @@ vm.runInNewContext(source, {app: {registerExtension(value) { extension = value; 
     Node.prototype.onConfigure = function () { configured++; };
     Node.prototype.onSerialize = function () { serialized++; };
     await extension.beforeRegisterNodeDef(Node, {name:"VTS VAE Decode Enhanced"});
+    assert.equal(new Node().widgets[60].options.max, Infinity);
+    function Settings() { this.widgets = [{name: "merserk_png_encode_workers", options: {max: 2048}}, {name: "other", options: {max: 2048}}]; this.onNodeCreated(); }
+    await extension.beforeRegisterNodeDef(Settings, {name:"VTS VAE Decode Enhanced Settings"});
+    assert.equal(new Settings().widgets[0].options.max, Infinity);
+    assert.equal(new Settings().widgets[1].options.max, 2048);
     const current = entries.map(([, value]) => value);
-    const legacy = current.filter((_, i) => i !== 21 && i !== 56 && i !== 57 && i !== 58 && i !== 59);
+    const legacy = current.filter((_, i) => i !== 21 && i !== 56 && i !== 57 && i !== 58 && i !== 59 && i !== 60);
     function load(values, inputs = [], properties = {}) {
         const node = new Node();
         node.inputs = inputs;
@@ -89,7 +94,7 @@ vm.runInNewContext(source, {app: {registerExtension(value) { extension = value; 
     assert.deepEqual(valuesOf(load(aligned)), aligned);
     const ambiguous = [...legacy, "unexpected padding"];
     const untouched = load(ambiguous);
-    assert.deepEqual(valuesOf(untouched), [...ambiguous, false, 10, false, "Downscale Before Send"]);
+    assert.deepEqual(valuesOf(untouched), [...ambiguous, false, 10, false, "Downscale Before Send", 2]);
     const saved = {}; untouched.onSerialize(saved);
     assert.equal(saved.properties?.vts_enhanced_direct_schema, undefined);
     function Standalone() {}

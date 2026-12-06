@@ -239,7 +239,9 @@ class VTSMerserkTemporalEnhance(ScaleToMinDimensions):
                 start_sequence=0, num_workers=1, webp_lossless=True,
                 _frame_observer=None, _enhanced_output=False, _direct_disk_write=False,
                 _direct_tail_indices=None, gpu_stabilization=False, frame_limit=10,
-                gpu_interpolation_motion=False, _downscale_after_merserk=False):
+                gpu_interpolation_motion=False, _downscale_after_merserk=False, _png_encode_workers=3):
+        if isinstance(_png_encode_workers, bool) or not isinstance(_png_encode_workers, int) or _png_encode_workers < 1:
+            raise ValueError('Merserk PNG encode workers must be a positive integer.')
         if isinstance(frame_limit, bool) or not isinstance(frame_limit, int) or frame_limit < 0:
             raise ValueError("Merserk frame limit must be a non-negative integer.")
         input_storage = return_type == "Input"
@@ -550,12 +552,10 @@ class VTSMerserkTemporalEnhance(ScaleToMinDimensions):
                                         raise error
 
                         try:
-                            # Each reservation is made in ordinal order. At most three
-                            # futures exist beyond the frame currently owned by sender.
-                            # Keep all three lookahead reservations encoding concurrently.
-                            with ThreadPoolExecutor(max_workers=3, thread_name_prefix='vts-temporal-png') as encoders:
+                            # Bound lookahead to the configured parallel encoder count.
+                            with ThreadPoolExecutor(max_workers=_png_encode_workers, thread_name_prefix='vts-temporal-png') as encoders:
                                 next_index = 0
-                                while next_index < min(count, 3):
+                                while next_index < min(count, _png_encode_workers):
                                     pending_png.append(encoders.submit(encode, next_index))
                                     next_index += 1
                                 try:

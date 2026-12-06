@@ -3,6 +3,15 @@ import { app } from "../../scripts/app.js";
 app.registerExtension({
     name: "VTS.EnhancedDirectOutputMigration",
     async beforeRegisterNodeDef(nodeType, nodeData) {
+        if (!["VTS VAE Decode Enhanced", "VTS VAE Decode Enhanced Settings"].includes(nodeData.name)) return;
+        // ComfyUI supplies an implicit INT maximum; this one control is unbounded.
+        const created = nodeType.prototype.onNodeCreated;
+        nodeType.prototype.onNodeCreated = function () {
+            const result = created?.apply(this, arguments);
+            const widget = (this.widgets ?? []).find(item => item.name === "merserk_png_encode_workers");
+            if (widget?.options) widget.options.max = Infinity;
+            return result;
+        };
         if (nodeData.name !== "VTS VAE Decode Enhanced") return;
         const onCreated = nodeType.prototype.onNodeCreated;
         nodeType.prototype.onNodeCreated = function () {
@@ -34,7 +43,9 @@ app.registerExtension({
             const limit = index("merserk_frame_limit");
             const motion = index("merserk_gpu_interpolation_motion");
             const downscaling = index("merserk_downscaling");
-            const suffixLength = downscaling === widgets.length - 1 ? downscaling : widgets.length;
+            const workers = index("merserk_png_encode_workers");
+            const beforeWorkers = workers === widgets.length - 1 ? workers : widgets.length;
+            const suffixLength = downscaling === beforeWorkers - 1 ? downscaling : beforeWorkers;
             const beforeMotion = motion === suffixLength - 1 ? motion : suffixLength;
             const suffixEnd = limit === beforeMotion - 1 ? limit : beforeMotion;
             const oldWidgetCount = stabilization === suffixEnd - 1 ? stabilization : suffixEnd;
@@ -42,7 +53,7 @@ app.registerExtension({
                     || policy <= sizing || device !== policy + 1 || device !== oldWidgetCount - 1
                     || (values.length !== oldWidgetCount - 1 && values.length !== oldWidgetCount
                         && values.length !== suffixEnd && values.length !== beforeMotion && values.length !== suffixLength
-                        && values.length !== widgets.length)) return result;
+                        && values.length !== beforeWorkers && values.length !== widgets.length)) return result;
             const linked = name => (info.inputs ?? []).some(input =>
                 (input.name === name || input.widget?.name === name) && input.link != null);
             if (typeof values[direct] === "boolean"
