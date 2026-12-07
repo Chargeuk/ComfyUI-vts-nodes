@@ -292,3 +292,28 @@ def test_cli_fetch_pack_resumes_after_failure(files, monkeypatch, tmp_path):
     with safe_open(str(output), framework="pt", device="cpu") as handle:
         for key, tensor in reference.items():
             torch.testing.assert_close(handle.get_tensor(key), tensor)
+
+
+def test_adjustable_sigmas_match_presets_and_interpolate_raw_time():
+    assert torch.equal(ic.adjustable_sigmas(4, 0), ic.select_sigmas("up4"))
+    assert torch.equal(ic.adjustable_sigmas(3, 1), ic.select_sigmas("up3"))
+    assert torch.equal(ic.adjustable_sigmas(1, 1), ic.select_sigmas("up3")[[0, -1]])
+    # Start is independent of step count; coordinates for three steps at 0.5
+    # are 0.5, 5/3, 17/6, 4 along the raw five-point tail.
+    raw = torch.tensor(ic._RAW_GRID[-5:])
+    coords = (0.5, 5 / 3, 17 / 6, 4.0)
+    values = torch.tensor([float(raw[int(x)]) if x == 4 else
+        float(raw[int(x)]) + (float(raw[int(x) + 1]) - float(raw[int(x)])) * (x - int(x))
+        for x in coords])
+    expected = 12 * values / (1 + 11 * values)
+    torch.testing.assert_close(ic.adjustable_sigmas(3, 0.5), expected)
+    assert ic.adjustable_sigmas(2, 0.5)[0] == ic.adjustable_sigmas(7, 0.5)[0]
+    assert ic.adjustable_sigmas(3, 0)[0] != ic.adjustable_sigmas(3, 1)[0]
+
+
+@pytest.mark.parametrize("steps,start", [(0, 1), (-1, 1), (1.5, 1), (True, 1),
+                                          (3, -0.01), (3, 1.01), (3, float("nan")),
+                                          (3, float("inf")), (3, True), (3, "0.5")])
+def test_adjustable_sigmas_reject_invalid_inputs(steps, start):
+    with pytest.raises(ValueError):
+        ic.adjustable_sigmas(steps, start)

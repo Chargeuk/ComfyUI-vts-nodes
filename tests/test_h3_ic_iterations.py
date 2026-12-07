@@ -104,7 +104,9 @@ class IterationTests(unittest.TestCase):
         disk_audio_node(RegisteredSource, prefix="test")
         for cls in (RegisteredSource, split_node.VTSMiniMaxH3SplitSamplerIC):
             optional = cls.INPUT_TYPES()["optional"]
-            self.assertEqual(list(optional)[-1], "ic_iterations")
+            expected_tail = (["ic_iterations", "refinement_steps", "refinement_start"]
+                             if cls is RegisteredSource else ["ic_iterations"])
+            self.assertEqual(list(optional)[-len(expected_tail):], expected_tail)
             self.assertEqual(optional["ic_iterations"][1]["default"], 1)
             self.assertEqual(optional["ic_iterations"][1]["min"], 1)
 
