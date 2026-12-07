@@ -3,12 +3,14 @@ import { app } from "../../scripts/app.js";
 app.registerExtension({
     name: "VTS.EnhancedDirectOutputMigration",
     async beforeRegisterNodeDef(nodeType, nodeData) {
-        if (!["VTS VAE Decode Enhanced", "VTS VAE Decode Enhanced Settings"].includes(nodeData.name)) return;
+        if (!["VTS VAE Decode Enhanced", "VTS VAE Decode Enhanced Settings",
+              "VTS VAE Decode Tiled Colour Match", "VTS Merserk Temporal Enhance",
+              "VTS Merserk Frame Interpolate", "VTS Merserk Enhance"].includes(nodeData.name)) return;
         // ComfyUI supplies an implicit INT maximum; this one control is unbounded.
         const created = nodeType.prototype.onNodeCreated;
         nodeType.prototype.onNodeCreated = function () {
             const result = created?.apply(this, arguments);
-            const widget = (this.widgets ?? []).find(item => item.name === "merserk_png_encode_workers");
+            const widget = (this.widgets ?? []).find(item => ["merserk_png_encode_workers", "png_encode_workers"].includes(item.name));
             if (widget?.options) widget.options.max = Infinity;
             return result;
         };

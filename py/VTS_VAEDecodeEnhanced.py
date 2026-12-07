@@ -22,6 +22,7 @@ from VTS_MerserkTemporalEnhance import (VTSMerserkTemporalEnhance, MerserkStartu
 from vtsUtils import DiskImage, ensure_image_output_defaults, resolve_list_mapped_output_identity, save_images
 from vts_latent_nodes import disk_latent_node
 from vts_h3_context import context_controls, store_context
+from vts_merserk_settings import merserk_input_types, merserk_settings, temporal_options
 
 LOG = logging.getLogger(__name__)
 CONTEXT_SOURCES = ["None", "Provided context samples", "Decoded frames (before RelayVSR)",
@@ -241,17 +242,10 @@ class VTS_VAEDecodeEnhanced(VTS_VAEDecodeTiled):
             options['sizing_mode'] = 'Scale to Min'
         if not options['enable_neural_rendering']:
             options['nr_style'] = 'Default'
-        direct_disk_write = kwargs.pop('merserk_direct_disk_write', False)
-        downscaling = kwargs.pop('merserk_downscaling', 'Downscale Before Send')
-        if downscaling not in ('Downscale Before Send', 'Downscale After Merserk'):
-            raise ValueError('Unknown Merserk downscaling mode.')
-        options['_downscale_after_merserk'] = downscaling == 'Downscale After Merserk'
-        options['gpu_stabilization'] = kwargs.pop('merserk_gpu_stabilization', False)
-        options['gpu_interpolation_motion'] = kwargs.pop('merserk_gpu_interpolation_motion', False)
-        options['frame_limit'] = kwargs.pop('merserk_frame_limit', 10)
-        options['_png_encode_workers'] = kwargs.pop('merserk_png_encode_workers', 2)
-        options['_upload_format'] = kwargs.pop('merserk_upload_format', 'PNG')
-        options['_upload_chunk_mib'] = kwargs.pop('merserk_upload_chunk_mib', 0.25)
+        common_values = {name: kwargs.pop(name) for name in merserk_input_types() if name in kwargs}
+        common_values['merserk_server_url'] = options.pop('server_url')
+        options.update(temporal_options(merserk_settings(common_values)))
+        direct_disk_write = options.pop('_direct_disk_write')
         multiplier = int(options.pop('interpolation_multiplier', 1))
         if multiplier not in (1, 2, 3, 4, 8):
             raise ValueError('Merserk interpolation multiplier must be 1, 2, 3, 4 or 8.')
@@ -389,18 +383,18 @@ class VTS_VAEDecodeEnhanced(VTS_VAEDecodeTiled):
 
                 def run_merserk():
                     select_tail()
-                    return VTSMerserkTemporalEnhance().enhance(images, return_type=kwargs['return_type'], **options)[0]
+                    return VTSMerserkTemporalEnhance().enhance_with_multiplier(images, return_type=kwargs['return_type'], **options)
 
                 try:
                     try:
-                        result_images = run_merserk()
+                        result_images, actual = run_merserk()
                     except MerserkInterpolationUnavailable:
                         if multiplier == 1:
                             raise
                         LOG.warning('Merserk frame generation is unavailable; retrying without interpolation on the configured server.')
                         multiplier = 1
                         options['enable_frame_interpolation'] = False
-                        result_images = run_merserk()
+                        result_images, actual = run_merserk()
                 except MerserkStartupError as exc:
                     LOG.warning('Merserk could not start (%s); continuing with incoming frames.', exc)
                     multiplier = 1
@@ -409,9 +403,9 @@ class VTS_VAEDecodeEnhanced(VTS_VAEDecodeTiled):
                     # The disk path streams the existing frames through its local
                     # writer; Tensor can retain the incoming batch directly.
                     if kwargs['return_type'] == 'DiskImage':
-                        result_images = run_merserk()
+                        result_images, actual = run_merserk()
                     else:
-                        result_images = images
+                        result_images, actual = images, 1
                 if kwargs['return_type'] == 'DiskImage':
                     staged = result_images
                     del images
@@ -419,12 +413,8 @@ class VTS_VAEDecodeEnhanced(VTS_VAEDecodeTiled):
                 else:
                     images = result_images
                     output_count = len(images)
-                if output_count != original_count:
-                    if original_count <= 1 or output_count < original_count:
-                        raise ValueError('Merserk returned an inconsistent frame count.')
-                    actual, remainder = divmod(output_count - 1, original_count - 1)
-                    if remainder:
-                        raise ValueError('Merserk returned an inconsistent frame count.')
+                if output_count != (original_count - 1) * actual + 1:
+                    raise ValueError('Merserk returned an inconsistent frame count.')
                 if staged is not None and merserk_context and actual != (multiplier if original_count > 1 else 1):
                     raise ValueError('Merserk returned an unexpected interpolation multiplier for context.')
             if has_context and not provided:
@@ -494,6 +484,10 @@ def _inputs_with_gpu_stabilization(cls):
     inputs['optional']['merserk_upload_chunk_mib'] = ('FLOAT', {
         'default': 0.25, 'min': 0.001, 'max': 16.0, 'step': 0.001,
         'tooltip': 'Maximum upload chunk size in MiB. Non-default values require a compatible Merserk server.'})
+    # Reuse shared definitions without changing the established widget order.
+    for name, spec in merserk_input_types().items():
+        if name in inputs['optional']:
+            inputs['optional'][name] = spec
     return inputs
 VTS_VAEDecodeEnhanced.INPUT_TYPES = _inputs_with_gpu_stabilization
 

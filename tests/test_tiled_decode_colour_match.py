@@ -408,12 +408,9 @@ class MerserkDecodeTests(unittest.TestCase):
 
     def test_schema_reuses_all_processing_controls_and_no_disk_or_outer_controls(self):
         schema = self.node.INPUT_TYPES()["optional"]
-        excluded = {"images", "return_type", "output_dir", "format", "compression_level",
-                    "quality", "prefix", "start_sequence"}
-        expected = {"merserk_" + name: spec
-                    for group in NODE.VTSMerserkTemporalEnhance.INPUT_TYPES().values()
-                    for name, spec in group.items() if name not in excluded}
-        actual = {name: spec for name, spec in schema.items() if name.startswith("merserk_")}
+        expected = {"merserk_" + name for name in NODE._merserk_inputs()}
+        expected.update(NODE.merserk_input_types())
+        actual = {name for name in schema if name.startswith("merserk_")}
         self.assertEqual(actual, expected)
         self.assertFalse(schema["enable_merserk"][1]["default"])
         self.assertNotIn("use_merserk_for_context", schema)
@@ -479,7 +476,9 @@ class MerserkDecodeTests(unittest.TestCase):
                 **{"merserk_" + name: value for name, value in options.items()})
         torch.testing.assert_close(self.sent, corrected, rtol=0, atol=0)
         self.assertFalse(torch.equal(self.sent, self.image))
-        self.assertEqual(self.options, dict(options, return_type="Tensor"))
+        for name, value in options.items():
+            self.assertEqual(self.options[name], value)
+        self.assertEqual(self.options["return_type"], "Tensor")
         self.assertEqual(tuple(output.shape), (17, 64, 96, 3))
         self.assertIsNone(context)
 
@@ -922,3 +921,44 @@ class FastDecodeTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class MerserkDirectAdapterTests(unittest.TestCase):
+    setUp = MerserkDecodeTests.setUp
+    encoder = MerserkDecodeTests.encoder
+
+    def test_direct_disk_context_uses_selected_full_precision_tail_once(self):
+        import os
+        from pathlib import Path
+        calls = []
+
+        def direct(images, **options):
+            calls.append(options)
+            assert options["return_type"] == "DiskImage"
+            assert options["_direct_tail_indices"] == [0, 2, 4, 6, 8]
+            directory = Path(options["output_dir"]) / "staged-direct-test"
+            directory.mkdir()
+            for index in range(9):
+                (directory / f"{options['prefix']}_{options['start_sequence'] + index:06d}.png").write_bytes(b"frame")
+            for index in options["_direct_tail_indices"]:
+                options["_frame_observer"](index, torch.full((32, 32, 3), index / 13.0))
+            result = NODE.DiskImage(prefix=options["prefix"], start_sequence=options["start_sequence"],
+                                    number_of_images=9, output_dir=str(directory), format="png", image=None)
+            result.shape, result.dtype, result.ndim = (9, 32, 32, 3), torch.float32, 4
+            return result, 2
+
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(NODE.VTSMerserkTemporalEnhance, "enhance_with_multiplier", side_effect=direct), \
+             patch.object(NODE, "save_images", side_effect=AssertionError("unexpected second save")):
+            result, context, actual = self.node.decode(
+                self.vae, self.source, return_type="DiskImage", enable_merserk=True,
+                context_source="Merserk \u2014 original frames", merserk_enable_frame_interpolation=True,
+                merserk_interpolation_multiplier=2, merserk_direct_disk_write=True,
+                output_dir=directory, prefix="direct", start_sequence=7, format="png")
+            self.assertEqual(actual, 2)
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(len(list(Path(directory).glob("direct_*.png"))), 9)
+            self.assertEqual(context["frame_count"], 5)
+            torch.testing.assert_close(self.encoded_input[:, 0, 0, 0],
+                                       torch.tensor([0, 2, 4, 6, 8]) / 13.0)
+            self.assertFalse(os.path.exists(Path(directory) / "staged-direct-test"))

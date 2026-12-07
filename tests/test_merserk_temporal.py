@@ -22,6 +22,7 @@ class Socket:
     recovery_failures=0
     ready_fields={}
     result_fields={}
+    scene_cut=False
     def __init__(self,*args,**kwargs):
         self.messages=Queue(); self.frames=[]; self.closed=False; self.header=None
         self.instances.append(self)
@@ -68,7 +69,8 @@ class Socket:
                 with image.resize((self.setup['target_width'],self.setup['target_height'])) as result,io.BytesIO() as buffer:
                     result.save(buffer,format='PNG'); payload=buffer.getvalue()
             for _ in range(1 if self.header['index']==0 else self.multiplier):
-                self.messages.put(json.dumps(dict(type='enhanced',index=99 if self.bad_index else self.sent,bytes=len(payload))))
+                self.messages.put(json.dumps(dict(type='enhanced',index=99 if self.bad_index else self.sent,bytes=len(payload),
+                                                   scene_cut=self.scene_cut)))
                 for offset in range(0,len(payload),module.CHUNK_BYTES):
                     self.messages.put(payload[offset:offset+module.CHUNK_BYTES])
                 self.sent+=1
@@ -80,11 +82,83 @@ class Socket:
 class TemporalNodeTests(unittest.TestCase):
     def setUp(self):
         Socket.instances=[]; Socket.bad_index=False; Socket.error_after=None; Socket.recovery_failures=0
-        Socket.ready_fields={}; Socket.result_fields={}
+        Socket.ready_fields={}; Socket.result_fields={}; Socket.scene_cut=False
         self.node=module.VTSMerserkTemporalEnhance()
         self.images=torch.rand(3,96,128,4)
         self.images[...,3]=180/255
         patcher=patch.object(module,'connect',Socket); patcher.start(); self.addCleanup(patcher.stop)
+    def test_common_settings_defaults_and_node_contract(self):
+        settings = module.merserk_settings({})
+        self.assertEqual(settings['server_url'], 'http://127.0.0.1:7865')
+        self.assertEqual(settings['frame_limit'], 10)
+        self.assertEqual(settings['png_encode_workers'], 2)
+        self.assertFalse(module.temporal_options(settings)['_direct_disk_write'])
+        inputs = self.node.INPUT_TYPES()
+        self.assertEqual(inputs['optional']['merserk_upload_chunk_mib'][1]['default'], .25)
+        self.assertEqual(self.node.RETURN_TYPES, ('IMAGE', 'INT'))
+
+    def test_actual_multiplier_and_original_float_pixels(self):
+        result, actual = self.node.enhance_with_multiplier(
+            self.images, enable_scaling=False, enable_neural_rendering=False,
+            enable_frame_interpolation=True, interpolation_multiplier=3, _preserve_originals=True)
+        self.assertEqual(actual, 3)
+        self.assertTrue(torch.equal(result[::3], self.images))
+        bypass, actual = self.node.enhance_with_multiplier(
+            self.images, enable_scaling=False, enable_neural_rendering=False)
+        self.assertIs(bypass, self.images)
+        self.assertEqual(actual, 1)
+        with patch.object(self.node, 'enhance', return_value=(torch.empty(4, 1),)):
+            with self.assertRaisesRegex(ValueError, 'non-integral'):
+                self.node.enhance_with_multiplier(self.images)
+
+    def test_scene_cut_repeats_preserve_float_sources(self):
+        Socket.scene_cut = True
+        frames = torch.tensor([0.123456, 0.654321], dtype=torch.float32).reshape(2, 1, 1, 1).expand(2, 2, 2, 3).clone()
+        for multiplier in (2, 3, 4, 8):
+            with self.subTest(multiplier=multiplier):
+                result, actual = self.node.enhance_with_multiplier(
+                    frames, enable_scaling=False, enable_neural_rendering=False,
+                    enable_frame_interpolation=True, interpolation_multiplier=multiplier,
+                    _preserve_originals=True)
+                self.assertEqual(actual, multiplier)
+                for slot in range(1, multiplier):
+                    source = 0 if 2 * slot <= multiplier else 1
+                    self.assertTrue(torch.equal(result[slot], frames[source]))
+
+    def test_independent_iterations_requires_exact_confirmation(self):
+        for ack in (None, True, 1):
+            Socket.ready_fields = {'independent_iterations': ack}
+            with self.assertRaisesRegex(ValueError, 'did not confirm independent iterations'):
+                self.run_node(_independent_iterations=2)
+            self.assertEqual(Socket.instances[-1].frames, [])
+        Socket.ready_fields = {'independent_iterations': 2}
+        self.run_node(_independent_iterations=2)
+        self.assertEqual(Socket.instances[-1].setup['independent_iterations'], 2)
+        self.assertEqual(Socket.instances[-1].setup['parameters'], {
+            'nr_passes': 2, 'nr_style': 'Default', 'nr_intensity': 1.0,
+            'local_tone_strength': 1.0, 'local_structure_strength': 1.0,
+            'skin_structure_strength': -1.0, 'automatic_mask': False,
+            'nr_color_strength': 1.0, 'tone_preservation': 0.0,
+            'face_skin_protection': 0.0, 'grain_preservation': 0.0,
+        })
+        Socket.ready_fields = {}
+        self.run_node()
+        self.assertNotIn('independent_iterations', Socket.instances[-1].setup)
+        self.assertEqual(Socket.instances[-1].setup['parameters']['shimmer_suppression'], .6)
+
+    def test_shared_bundle_projects_only_merserk_options(self):
+        with patch.object(self.node, 'enhance', return_value=(self.images,)) as enhance:
+            self.node.enhance_with_multiplier(self.images, settings={
+                'merserk_nr_style': 'None', 'merserk_sizing_mode': 'None',
+                'merserk_interpolation_multiplier': 1, 'merserk_frame_limit': 3,
+                'tile_size_x': 777})
+        options = enhance.call_args.kwargs
+        self.assertFalse(options['enable_neural_rendering'])
+        self.assertFalse(options['enable_scaling'])
+        self.assertFalse(options['enable_frame_interpolation'])
+        self.assertEqual(options['frame_limit'], 3)
+        self.assertNotIn('tile_size_x', options)
+
     def run_node(self,**kwargs):
         params=dict(enable_scaling=False,nr_passes=2,shimmer_suppression=.6)
         params.update(kwargs)

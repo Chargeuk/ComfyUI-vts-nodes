@@ -1,11 +1,13 @@
 import logging
 import os
+import shutil
 import sys
 import weakref
 
 import folder_paths
 
 import torch
+import numpy as np
 
 from comfy import model_management
 
@@ -18,6 +20,8 @@ from VTS_MiniMaxH3MotionContext import FRAME_PER_TOKEN, _context_length, _pixel_
 from VTS_MerserkTemporalEnhance import VTSMerserkTemporalEnhance
 from vtsUtils import DiskImage, ensure_image_output_defaults, resolve_list_mapped_output_identity, save_images
 from vts_color_correction import METHODS, MODES, correct_images
+from vts_merserk_settings import merserk_input_types
+from vts_merserk_adapter import project_merserk_bundle as _project_merserk_bundle, common_merserk_options as _common_merserk_options
 
 
 LOG = logging.getLogger(__name__)
@@ -102,7 +106,7 @@ def _merserk_inputs():
     excluded = {"images", "return_type", "output_dir", "format", "compression_level",
                 "quality", "prefix", "start_sequence"}
     return {name: spec for group in VTSMerserkTemporalEnhance.INPUT_TYPES().values()
-            for name, spec in group.items() if name not in excluded}
+            for name, spec in group.items() if name not in excluded and name != "settings" and not name.startswith("merserk_")}
 
 
 
@@ -138,7 +142,7 @@ class VTS_VAEDecodeTiledColourMatch(VTS_VAEDecodeTiled):
             "context_samples": ("LATENT", {"tooltip": "H3 Tensor or DiskLatent, including nested AV. Provided context samples copies its latent tail without VAE conversion. Generated frame sources use only its spatial dimensions; otherwise they use samples dimensions."}),
             "context_source": (CONTEXT_SOURCES, {"default": "None", "tooltip": "Choose the next loop's video context independently of the image output. Generated frame tails use the connected original VAE to encode at context_samples resolution (or samples resolution). Both Merserk sources require Enable Merserk. Interpolated also requires frame interpolation: H3 still conditions at fixed 24 FPS, so denser frames can slow continuation motion or affect audio alignment."}),
             "context_length": (["22", "5", "39", "56"], {"default": "22", "tooltip": "Must match Prepare Loop Context. Copy or encode only the requested tail; short clips use the largest valid H3 length available. Provided latent tails must begin on the native H3 temporal cycle."}),
-            "enable_merserk": ("BOOLEAN", {"default": False, "tooltip": "Run Merserk Temporal Enhance after the full sequence is decoded and colour corrected. Scaling, neural rendering and interpolation have separate switches below. Off preserves the existing decoder behavior. Uses lossless 8-bit PNG transport; final files use this decoder's output settings."}),
+            "enable_merserk": ("BOOLEAN", {"default": False, "tooltip": "Run Merserk Temporal Enhance after the full sequence is decoded and colour corrected. Scaling, neural rendering and interpolation have separate switches below. Off preserves the existing decoder behavior. Uploads lossless PNG or uncompressed frames; streamed results use PNG. Final files use this decoder's output settings."}),
         })
         # Hidden tuple inputs keep legacy API constants flowing through Comfy's
         # get_input_data without recreating obsolete frontend controls.
@@ -209,9 +213,15 @@ class VTS_VAEDecodeTiledColourMatch(VTS_VAEDecodeTiled):
                context_output_dir="./tmp/disklatents", context_prefix="VAE_Decode_VTS_(Tiled_+_Colour_Match)",
                context_start_sequence=0, context_compression_level=3,
                fast_vae_name="None", fast_vae_keep_loaded=False, context_samples=None,
-               context_source=None, **kwargs):
+               context_source=None, settings=None, **kwargs):
         merserk_options = {name: kwargs.pop("merserk_" + name)
                            for name in _merserk_inputs() if "merserk_" + name in kwargs}
+        for name in merserk_input_types():
+            if name in kwargs:
+                merserk_options[name[8:]] = kwargs.pop(name)
+        _project_merserk_bundle(merserk_options, settings)
+        _common_merserk_options(merserk_options)
+        direct_disk_write = merserk_options.pop("_direct_disk_write", False)
         kwargs = ensure_image_output_defaults(kwargs)
         decode_args = dict(tile_size_x=tile_size_x, tile_size_y=tile_size_y,
                            overlap=overlap, temporal_size=temporal_size,
@@ -287,52 +297,112 @@ class VTS_VAEDecodeTiledColourMatch(VTS_VAEDecodeTiled):
             context_images = images[-frame_count:].clone()
 
         actual_interpolation_multiplier = 1
-        if enable_merserk:
-            input_count = len(images)
-            model_management.throw_exception_if_processing_interrupted()
-            images, = VTSMerserkTemporalEnhance().enhance(images, return_type="Tensor", **merserk_options)
-            output_count = len(images)
-            if output_count != input_count:
-                if input_count <= 1 or output_count < input_count:
+        staged = None
+        try:
+            tail_frames = []
+            if enable_merserk:
+                input_count = len(images)
+                model_management.throw_exception_if_processing_interrupted()
+                direct = direct_disk_write and kwargs["return_type"] == "DiskImage"
+                if direct:
+                    prefix, start = resolve_list_mapped_output_identity(kwargs["prefix"], kwargs["start_sequence"])
+                    quality = kwargs["quality"]
+                    disk_quality = (101 if kwargs["format"].lower() == "webp" else 95) if quality is None else quality
+                    merserk_options.update(output_dir=kwargs["output_dir"], prefix=prefix, start_sequence=start,
+                        format=kwargs["format"], quality=disk_quality, compression_level=kwargs["compression_level"],
+                        webp_lossless=quality is None, num_workers=min(16, max(0, kwargs["num_workers"])),
+                        _enhanced_output=True, _direct_disk_write=True)
+                    multiplier = (merserk_options.get("interpolation_multiplier", 2)
+                                  if merserk_options.get("enable_frame_interpolation", False) and input_count > 1 else 1)
+                    output_count = (input_count - 1) * multiplier + 1
+                    if merserk_context:
+                        original = context_source.endswith("original frames")
+                        first = max(0, input_count - frame_count) * multiplier if original else max(0, output_count - frame_count)
+                        stride = multiplier if original else 1
+                        indices = list(range(first, output_count, stride))
+                        def observe(index, frame):
+                            if index not in indices:
+                                return
+                            tensor = (frame.detach().clone().unsqueeze(0) if isinstance(frame, torch.Tensor)
+                                      else torch.from_numpy(np.array(frame, dtype=np.float32) / 255).unsqueeze(0))
+                            if tensor.shape[1:3] != (target_video.shape[3] * 16, target_video.shape[4] * 16):
+                                tensor = _resize(tensor, target_video.shape[4] * 16, target_video.shape[3] * 16)
+                            tail_frames.append(tensor[0])
+                        merserk_options.update(_frame_observer=observe, _direct_tail_indices=indices)
+                images, actual_interpolation_multiplier = VTSMerserkTemporalEnhance().enhance_with_multiplier(
+                    images, return_type="DiskImage" if direct else "Tensor", **merserk_options)
+                if direct:
+                    staged = images
+                if len(images) != (input_count - 1) * actual_interpolation_multiplier + 1:
                     raise ValueError("Merserk returned an inconsistent frame count.")
-                actual_interpolation_multiplier, remainder = divmod(output_count - 1, input_count - 1)
-                if remainder:
-                    raise ValueError("Merserk returned an inconsistent frame count.")
+                if direct and merserk_context and actual_interpolation_multiplier != multiplier:
+                    raise ValueError("Merserk returned an unexpected interpolation multiplier for context.")
 
-        if has_context and not provided_context:
-            if merserk_context:
-                stride = actual_interpolation_multiplier if context_source == "Merserk — original frames" else 1
-                context_images = images[::stride][-frame_count:].clone()
-            if len(context_images) != frame_count:
-                raise ValueError("Selected context source has fewer frames than the requested H3 tail.")
-            # Select the temporal tail before resizing to avoid resizing a full clip.
-            if context_images.shape[1:3] != (target_video.shape[3] * 16, target_video.shape[4] * 16):
-                context_images = _resize(context_images, target_video.shape[4] * 16, target_video.shape[3] * 16)
-            model_management.throw_exception_if_processing_interrupted()
-            encoded = vae.encode(context_images)
-            expected = (1, 24, _steps_for_frames(frame_count), *target_video.shape[3:])
-            if not isinstance(encoded, torch.Tensor) or tuple(encoded.shape) != expected:
-                raise ValueError("Corrected H3 VAE encoding must produce latent shape %s." % (expected,))
-            context = {"video": encoded.detach().clone(), "frame_count": frame_count,
-                       "source_frames": source_frames}
-            del encoded, video, target_video, context_images
+            if has_context and not provided_context:
+                if merserk_context:
+                    if staged is not None:
+                        context_images = torch.stack(tail_frames) if tail_frames else None
+                    else:
+                        stride = actual_interpolation_multiplier if context_source.endswith("original frames") else 1
+                        context_images = images[::stride][-frame_count:].clone()
+                if context_images is None or len(context_images) != frame_count:
+                    raise ValueError("Selected context source has fewer frames than the requested H3 tail.")
+                # Select the temporal tail before resizing to avoid resizing a full clip.
+                if context_images.shape[1:3] != (target_video.shape[3] * 16, target_video.shape[4] * 16):
+                    context_images = _resize(context_images, target_video.shape[4] * 16, target_video.shape[3] * 16)
+                model_management.throw_exception_if_processing_interrupted()
+                encoded = vae.encode(context_images)
+                expected = (1, 24, _steps_for_frames(frame_count), *target_video.shape[3:])
+                if not isinstance(encoded, torch.Tensor) or tuple(encoded.shape) != expected:
+                    raise ValueError("Corrected H3 VAE encoding must produce latent shape %s." % (expected,))
+                context = {"video": encoded.detach().clone(), "frame_count": frame_count,
+                           "source_frames": source_frames}
+                del encoded, video, target_video, context_images
 
-        context = store_context(context, context_return_type, context_output_dir, context_prefix,
-                                context_start_sequence, context_compression_level)
+            context = store_context(context, context_return_type, context_output_dir, context_prefix,
+                                    context_start_sequence, context_compression_level)
 
-        if kwargs["return_type"] == "Tensor":
-            return images, context, actual_interpolation_multiplier
-        prefix, start = resolve_list_mapped_output_identity(kwargs["prefix"], kwargs["start_sequence"])
-        save_images(image=images, prefix=prefix, start_sequence=start,
-                    output_dir=kwargs["output_dir"], format=kwargs["format"],
-                    num_workers=kwargs["num_workers"], compression_level=kwargs["compression_level"],
-                    quality=kwargs["quality"])
-        result = DiskImage(prefix=prefix, start_sequence=start, number_of_images=len(images),
-                           output_dir=kwargs["output_dir"], format=kwargs["format"], image=images,
-                           compression_level=kwargs["compression_level"], quality=kwargs["quality"])
-        del images
-        model_management.soft_empty_cache()
-        return result, context, actual_interpolation_multiplier
+            if kwargs["return_type"] == "Tensor":
+                return images, context, actual_interpolation_multiplier
+            if staged is not None:
+                for index in range(len(staged)):
+                    filename = f"{prefix}_{start + index:06d}.{staged.format}"
+                    os.replace(os.path.join(staged.output_dir, filename), os.path.join(kwargs["output_dir"], filename))
+                result = DiskImage(prefix=prefix, start_sequence=start, number_of_images=len(staged),
+                    output_dir=kwargs["output_dir"], format=staged.format, image=None,
+                    compression_level=kwargs["compression_level"], quality=kwargs["quality"])
+                result.shape, result.dtype, result.ndim = staged.shape, staged.dtype, staged.ndim
+                DiskImage._saved_images.add(os.path.join(kwargs["output_dir"], f"{prefix}_\\d{{6}}\\.{kwargs['format']}"))
+                model_management.soft_empty_cache()
+                return result, context, actual_interpolation_multiplier
+            prefix, start = resolve_list_mapped_output_identity(kwargs["prefix"], kwargs["start_sequence"])
+            save_images(image=images, prefix=prefix, start_sequence=start,
+                        output_dir=kwargs["output_dir"], format=kwargs["format"],
+                        num_workers=kwargs["num_workers"], compression_level=kwargs["compression_level"],
+                        quality=kwargs["quality"])
+            result = DiskImage(prefix=prefix, start_sequence=start, number_of_images=len(images),
+                               output_dir=kwargs["output_dir"], format=kwargs["format"], image=images,
+                               compression_level=kwargs["compression_level"], quality=kwargs["quality"])
+            del images
+            model_management.soft_empty_cache()
+            return result, context, actual_interpolation_multiplier
+        finally:
+            if staged is not None:
+                shutil.rmtree(staged.output_dir, ignore_errors=True)
+
+
+
+# The latent decorator adds existing controls; append new widgets after them so
+# saved positional widget values continue to bind to the same controls.
+_tiled_inputs = VTS_VAEDecodeTiledColourMatch.INPUT_TYPES.__func__
+@classmethod
+def _tiled_inputs_with_common(cls):
+    inputs = _tiled_inputs(cls)
+    for name, spec in merserk_input_types().items():
+        inputs['optional'].setdefault(name, spec)
+    inputs['optional']['settings'] = ('VTS_VAE_DECODE_ENHANCED_SETTINGS',)
+    return inputs
+VTS_VAEDecodeTiledColourMatch.INPUT_TYPES = _tiled_inputs_with_common
 
 
 NODE_CLASS_MAPPINGS = {"VTS VAE Decode Tiled Colour Match": VTS_VAEDecodeTiledColourMatch}

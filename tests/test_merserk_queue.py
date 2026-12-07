@@ -1,4 +1,9 @@
 import importlib.util
+import json
+import sys
+
+import torch
+from merserk_adapter_socket import AdapterSocket
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -15,7 +20,6 @@ class QueueClientTests(unittest.TestCase):
     def nodes(self):
         for filename, classname in (
             ('VTS_MerserkTemporalEnhance', 'VTSMerserkTemporalEnhance'),
-            ('VTS_MerserkFrameInterpolate', 'VTSMerserkFrameInterpolate'),
         ):
             module = load(filename)
             yield module, getattr(module, classname)
@@ -34,6 +38,23 @@ class QueueClientTests(unittest.TestCase):
                 with self.assertRaises(TimeoutError): node._ready(None, 5)
             with patch.object(node, '_message', return_value=dict(type='queued', position=False)):
                 with self.assertRaises(ValueError): node._ready(None, 5)
+
+    def test_interpolate_uses_shared_queue_path(self):
+        module = load('VTS_MerserkFrameInterpolate')
+        temporal = sys.modules[module.VTSMerserkTemporalEnhance.__module__]
+
+        class QueuedSocket(AdapterSocket):
+            instances = []
+            def send(self, data):
+                if isinstance(data, str) and json.loads(data).get("version") in (1, 2):
+                    self.messages.put(json.dumps({"type": "queued", "position": 1}))
+                return super().send(data)
+
+        images = torch.rand(2, 64, 64, 3)
+        with patch.object(temporal, 'connect', QueuedSocket):
+            output, factor = module.VTSMerserkFrameInterpolate().interpolate(images)
+        self.assertEqual((len(output), factor), (3, 2))
+        self.assertTrue(QueuedSocket.instances[-1].closed)
 
 
 if __name__ == '__main__': unittest.main()

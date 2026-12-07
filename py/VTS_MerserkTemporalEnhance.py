@@ -33,6 +33,7 @@ if import_dir not in sys.path:
 from vtsUtils import DiskImage, vtsImageTypes
 from vts_websocket import connect, WebSocketSendTimeout
 from vts_image_sizing import ScaleToMinDimensions
+from vts_merserk_settings import merserk_input_types, merserk_settings, temporal_options
 
 CHUNK_BYTES = 256 * 1024
 LOG = logging.getLogger(__name__)
@@ -125,9 +126,9 @@ class VTSMerserkTemporalEnhance(ScaleToMinDimensions):
     @classmethod
     def INPUT_TYPES(cls):
         strength = {"default": 1.0, "min": 0.0, "max": 2.0, "step": 0.05}
-        return {"required": {
+        inputs = {"required": {
             "images": ("IMAGE", {"tooltip": "Ordered RGB/RGBA IMAGE batch or VTS DiskImage sequence with matching dimensions. Merserk preserves neural history between frames and resets it at scene cuts. Original frame order is preserved; optional interpolation inserts extra frames between them. Transport preserves 8-bit pixels, not HDR or arbitrary floating-point values."}),
-            "server_url": ("STRING", {"default": "http://192.168.1.1:7865", "tooltip": "Address of your Windows Merserk server, for example http://192.168.1.1:7865. Required for neural enhancement, enlargement or frame interpolation; local downscaling and bypass work without it."}),
+            "server_url": ("STRING", {"default": "http://127.0.0.1:7865", "tooltip": "Address of your Merserk server. Required for neural enhancement, enlargement or frame interpolation; local downscaling and bypass work without it."}),
             "return_type": (["Input", "Tensor", "DiskImage"], {"default": "Input", "tooltip": "Input keeps the input storage type. Tensor returns a normal IMAGE batch held in RAM. DiskImage saves only the final images on this ComfyUI machine and returns their file references, which is more memory-efficient for large batches."}),
             "upscaling_factor": ("FLOAT", {"default": 1.0, "min": 0.01, "max": 16384.0, "step": 0.05, "tooltip": "Used only when scaling is enabled and sizing_mode is Multiplier. Multiplies width and height: 2 doubles each side, 1 keeps the size, and 0.5 halves each side. Dimensions are rounded to even pixels. Enlargement uses RTX VSR; reduction uses Lanczos."}),
             "nr_passes": ("INT", {"default": 1, "min": 1, "max": 4, "tooltip": "Native Merserk neural passes per source frame, before interpolation. Generated frames are not neurally processed again. More passes can strengthen enhancement and cost more processing time; more is not always better. Temporal history is retained across successive frames. There is no outer iteration loop."}),
@@ -164,10 +165,16 @@ class VTSMerserkTemporalEnhance(ScaleToMinDimensions):
             "webp_lossless": ("BOOLEAN", {"default": True, "tooltip": "Save WebP without losing pixels or alpha by default. Off uses the selected lossy WebP quality; Quality 101 always saves lossless WebP."}),
             "num_workers": ("INT", {"default": 1, "min": 0, "max": 16, "tooltip": "Parallel disk writers. 0 saves synchronously; queued frames are bounded by this value. More workers can use more RAM. Temporal processing remains ordered."}),
         }}
+        # Append controls to preserve older workflow widget positions.
+        controls = merserk_input_types()
+        controls.pop("merserk_server_url")
+        inputs["optional"].update(controls)
+        inputs["optional"]["settings"] = ("VTS_VAE_DECODE_ENHANCED_SETTINGS", {"tooltip": "Optional Enhanced settings bundle; only its Merserk controls apply to this node."})
+        return inputs
 
-    RETURN_TYPES = ("IMAGE",)
-    RETURN_NAMES = ("images",)
-    FUNCTION = "enhance"
+    RETURN_TYPES = ("IMAGE", "INT")
+    RETURN_NAMES = ("images", "actual_interpolation_multiplier")
+    FUNCTION = "enhance_with_multiplier"
     CATEGORY = "VTS/video"
     DESCRIPTION = "Temporal neural enhancement of ordered images with optional RTX VSR scaling and DLSS frame interpolation. One server stream, lossless PNG transport and bounded streaming buffers. No outer iterations, video files or HDR."
 
@@ -227,7 +234,65 @@ class VTSMerserkTemporalEnhance(ScaleToMinDimensions):
                 # The failed attempt cleans its own partial output. Replay every
                 # original frame so VSR, scene detection and NR history agree.
 
-    def _enhance_once(self, images, server_url="http://192.168.1.1:7865", return_type="Input",
+    def enhance_with_multiplier(self, images, **options):
+        # Only Merserk settings travel from the Enhanced decoder bundle.
+        linked = options.pop("settings", None)
+        if linked is not None:
+            if not isinstance(linked, dict):
+                raise ValueError("Invalid VAE Decode VTS (Enhanced) settings bundle.")
+            schema = self.INPUT_TYPES()
+            names = set(schema["required"]) | set(schema["optional"])
+            transport = merserk_input_types()
+            for key, value in linked.items():
+                if not key.startswith("merserk_"):
+                    continue
+                name = key[len("merserk_"):]
+                if key in transport:
+                    if name == "server_url":
+                        options["server_url"] = value
+                    else:
+                        options[key] = value
+                elif name in names:
+                    options[name] = value
+            if linked.get("merserk_sizing_mode") == "None":
+                options["enable_scaling"] = False
+                options["sizing_mode"] = "Scale to Min"
+            elif "merserk_sizing_mode" in linked:
+                options["enable_scaling"] = True
+            if linked.get("merserk_nr_style") == "None":
+                options["enable_neural_rendering"] = False
+                options["nr_style"] = "Default"
+            elif "merserk_nr_style" in linked:
+                options["enable_neural_rendering"] = True
+            if "merserk_interpolation_multiplier" in linked:
+                factor = linked["merserk_interpolation_multiplier"]
+                if type(factor) is not int or factor not in (1, 2, 3, 4, 8):
+                    raise ValueError("Invalid Merserk interpolation multiplier.")
+                options["enable_frame_interpolation"] = factor > 1
+                options["interpolation_multiplier"] = max(2, factor)
+        # Public widget names coexist with the private adapter API.
+        public = {key: options.pop(key) for key in list(options) if key.startswith("merserk_")}
+        if public:
+            shared = merserk_settings(public)
+            if "server_url" in options:
+                shared["server_url"] = options["server_url"]
+            for key, value in temporal_options(shared).items():
+                options.setdefault(key, value)
+        # The graph shares the two-worker default; legacy Python callers retain three.
+        options.setdefault("_png_encode_workers", 2)
+        result = self.enhance(images, **options)[0]
+        source_count, result_count = len(images), len(result)
+        if source_count == 1:
+            if result_count != 1:
+                raise ValueError("Merserk returned an inconsistent frame count.")
+            actual = 1
+        else:
+            actual, remainder = divmod(result_count - 1, source_count - 1)
+            if remainder or actual < 1:
+                raise ValueError("Merserk returned an inconsistent frame count (non-integral interpolation multiplier).")
+        return result, actual
+
+    def _enhance_once(self, images, server_url="http://127.0.0.1:7865", return_type="Input",
                 upscaling_factor=1.0, nr_passes=1, nr_style="Default", nr_intensity=1.0,
                 local_tone_strength=1.0, local_structure_strength=1.0, skin_structure_strength=-1.0,
                 automatic_mask=False, nr_color_strength=1.0, tone_preservation=0.0,
@@ -240,7 +305,10 @@ class VTSMerserkTemporalEnhance(ScaleToMinDimensions):
                 start_sequence=0, num_workers=1, webp_lossless=True,
                 _frame_observer=None, _enhanced_output=False, _direct_disk_write=False,
                 _direct_tail_indices=None, gpu_stabilization=False, frame_limit=10,
-                gpu_interpolation_motion=False, _downscale_after_merserk=False, _png_encode_workers=3, _upload_format="PNG", _upload_chunk_mib=0.25):
+                gpu_interpolation_motion=False, _downscale_after_merserk=False, _png_encode_workers=3, _upload_format="PNG", _upload_chunk_mib=0.25,
+                _independent_iterations=None, _preserve_originals=False):
+        if _independent_iterations is not None and (type(_independent_iterations) is not int or _independent_iterations < 1):
+            raise ValueError("Independent iterations must be a positive integer.")
         if (isinstance(_upload_chunk_mib, bool) or not isinstance(_upload_chunk_mib, (int, float))
                 or not math.isfinite(_upload_chunk_mib) or not 0.001 <= _upload_chunk_mib <= 16):
             raise ValueError('Merserk upload chunk size must be finite and between 0.001 and 16 MiB.')
@@ -313,6 +381,9 @@ class VTSMerserkTemporalEnhance(ScaleToMinDimensions):
             nr_color_strength=nr_color_strength, tone_preservation=tone_preservation,
             face_skin_protection=face_skin_protection, grain_preservation=grain_preservation,
             shimmer_suppression=shimmer_suppression) if enable_neural_rendering else {}
+        if _independent_iterations is not None:
+            # Still-image iterations have no temporal shimmer parameter.
+            parameters.pop("shimmer_suppression", None)
         if remote:
             if max(*upload_size, tw, th) > 16384 or max(upload_size[0] * upload_size[1], tw * th) > 100_000_000:
                 raise ValueError("Requested frames exceed the server's size limit.")
@@ -335,7 +406,7 @@ class VTSMerserkTemporalEnhance(ScaleToMinDimensions):
                     destination = Path(os.path.expandvars(output_dir)).expanduser() if output_dir.strip() else Path(folder_paths.get_output_directory()) / "merserk_temporal"
                 destination.mkdir(parents=True, exist_ok=True)
                 destination = destination.resolve()
-                if _direct_disk_write and _enhanced_output and remote:
+                if _direct_disk_write and remote:
                     owned = False
                     try:
                         probe = secrets.token_hex(16)
@@ -347,7 +418,8 @@ class VTSMerserkTemporalEnhance(ScaleToMinDimensions):
                         if not mapped:
                             raise ValueError('No Windows path mapping.')
                         direct = dict(directory=mapped, probe=probe, prefix=prefix,
-                                      start_sequence=start_sequence, format=format, quality=quality,
+                                      start_sequence=start_sequence, format=format,
+                                      quality=101 if format == "webp" and webp_lossless and not _enhanced_output else quality,
                                       compression_level=compression_level,
                                       tail_indices=list(_direct_tail_indices or []))
                     except (OSError, ValueError, subprocess.SubprocessError):
@@ -400,7 +472,7 @@ class VTSMerserkTemporalEnhance(ScaleToMinDimensions):
                             else:
                                 jpeg.save(path, format="JPEG", quality=min(quality, 100), subsampling=0)
                     elif format == "webp":
-                        lossless = webp_lossless or quality == 101
+                        lossless = (quality == 101) if _enhanced_output else (webp_lossless or quality == 101)
                         if _enhanced_output:
                             image.save(path, format="WEBP", lossless=lossless,
                                        quality=100 if lossless else min(quality, 100), method=min(compression_level, 6))
@@ -427,7 +499,11 @@ class VTSMerserkTemporalEnhance(ScaleToMinDimensions):
                             pending.popleft().result()
                         pending.append(writer.submit(save_frame, index, image.copy()))
                 else:
-                    output[index].copy_(torch.from_numpy(np.array(image, dtype=np.float32) / 255))
+                    if (_preserve_originals and interpolate and not enable_neural_rendering
+                            and (tw, th) == (width, height) and index % multiplier == 0):
+                        output[index].copy_(images[index // multiplier].detach().cpu())
+                    else:
+                        output[index].copy_(torch.from_numpy(np.array(image, dtype=np.float32) / 255))
                 progress.update(1)
                 console_progress.update(1)
                 if remote and index == 0:
@@ -451,6 +527,8 @@ class VTSMerserkTemporalEnhance(ScaleToMinDimensions):
                     target_height=th, channels=channels, frame_count=count, enable_neural_rendering=enable_neural_rendering,
                     vsr_quality={'Low':1,'Medium':2,'High':3,'Ultra':4}[vsr_quality],
                     parameters=parameters, timeout_seconds=timeout_seconds, frame_limit=frame_limit)
+                if _independent_iterations is not None:
+                    setup["independent_iterations"] = _independent_iterations
                 # Omit the default to remain compatible with older servers.
                 if upload_chunk_bytes != CHUNK_BYTES:
                     setup['upload_chunk_bytes'] = upload_chunk_bytes
@@ -482,6 +560,10 @@ class VTSMerserkTemporalEnhance(ScaleToMinDimensions):
                         raise MerserkStartupError('Merserk did not become ready before upload.') from exc
                     expected = dict(type='ready',version=3 if direct_active else setup['version'],output_count=output_count,
                                     width=tw,height=th,channels=channels,chunk_bytes=CHUNK_BYTES)
+                    if (_independent_iterations is not None and
+                            (type(ready.get("independent_iterations")) is not int or
+                             ready["independent_iterations"] != _independent_iterations)):
+                        raise ValueError("Merserk server did not confirm independent iterations; update the server.")
                     if upload_chunk_bytes != CHUNK_BYTES and (type(ready.get('upload_chunk_bytes')) is not int or ready['upload_chunk_bytes'] != upload_chunk_bytes):
                         raise ValueError('Merserk server did not confirm the requested upload chunk size; update the server.')
                     if raw_upload and ready.get('input_format') != 'raw':
@@ -704,6 +786,15 @@ class VTSMerserkTemporalEnhance(ScaleToMinDimensions):
                                         if image.format != 'PNG' or image.mode != ('RGBA' if channels==4 else 'RGB'):
                                             raise ValueError("Expected an 8-bit PNG with matching channels.")
                                         emit(index,image)
+                                    if (saved_directory is None and _preserve_originals and interpolate
+                                            and not enable_neural_rendering and (tw, th) == (width, height)
+                                            and source_index > 0 and header.get("scene_cut") is True):
+                                        # Scene-cut slots repeat the nearest source, including the
+                                        # earlier source at the midpoint. Keep original float pixels.
+                                        slot = index - (source_index - 1) * multiplier
+                                        if 0 < slot < multiplier:
+                                            source = source_index - 1 if 2 * slot <= multiplier else source_index
+                                            output[index].copy_(images[source].detach().cpu())
                                     del data
                                     index += 1
                                 if interpolate:
