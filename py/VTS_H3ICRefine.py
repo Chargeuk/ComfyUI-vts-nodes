@@ -1,5 +1,6 @@
 """Refine an existing video and soundtrack using the native H3 IC pipeline."""
 
+from collections.abc import Mapping
 import os
 import sys
 
@@ -92,7 +93,7 @@ class VTSMiniMaxH3ICRefine:
             raise ValueError("IC Refine input width and height must be positive multiples of 32 pixels")
         if any(not torch.isfinite(frame).all() for frame in images):
             raise ValueError("IC Refine images contain non-finite values")
-        if not isinstance(audio, dict) or not isinstance(audio.get("waveform"), torch.Tensor):
+        if not isinstance(audio, Mapping) or not isinstance(audio.get("waveform"), torch.Tensor):
             raise ValueError("IC Refine requires AUDIO with a waveform tensor and sample rate")
         wave = audio["waveform"]
         if wave.ndim != 3 or wave.shape[0] != 1 or wave.shape[1] not in (1, 2) or wave.shape[2] == 0 or not torch.isfinite(wave).all():
