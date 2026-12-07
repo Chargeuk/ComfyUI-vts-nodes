@@ -33,6 +33,43 @@ class AudioVAE:
 
 
 class RegisteredICRefineTests(unittest.TestCase):
+    def test_adjustable_schedule_registered_wiring_and_legacy_defaults(self):
+        class RegisteredNode(node.NODE_CLASS_MAPPINGS["VTSMiniMaxH3ICRefine"]):
+            pass
+        disk_audio_node(RegisteredNode, prefix="VTSMiniMaxH3ICRefine")
+        optional = RegisteredNode.INPUT_TYPES()["optional"]
+        self.assertEqual(list(optional)[-2:], ["refinement_steps", "refinement_start"])
+        self.assertLess(list(optional).index("audio_device"), list(optional).index("refinement_steps"))
+        self.assertLess(list(optional).index("refined_latent_compression_level"), list(optional).index("refinement_steps"))
+        schedule, config = optional["refinement_sigma_schedule"]
+        self.assertEqual(schedule, node._SCHEDULE + [node._ADJUSTABLE_SCHEDULE])
+        self.assertEqual(config["default"], node._ADJUSTABLE_SCHEDULE)
+        self.assertEqual(optional["refinement_steps"][1]["default"], 3)
+        self.assertNotIn("max", optional["refinement_steps"][1])
+        self.assertEqual(optional["refinement_start"][1]["default"], 1.0)
+        captured = []
+        def refine(*args):
+            captured.append(args[11])
+            return args[2]
+        common = dict(model=object(), clip=object(), video_vae=VideoVAE(), audio_vae=AudioVAE(),
+                      images=torch.ones(5, 32, 32, 3),
+                      audio={"waveform": torch.ones(1, 2, 100), "sample_rate": 32000},
+                      audio_mode="Input Audio")
+        preset = torch.tensor([0.75, 0.0])
+        with (mock.patch.object(node, "prepare_ic_options", return_value=(preset, "", "", "", "")) as prepare,
+              mock.patch.object(node, "refine", side_effect=refine)):
+            RegisteredNode().execute(**common, refinement_sigma_schedule=node._ADJUSTABLE_SCHEDULE,
+                                     refinement_steps=4, refinement_start=0.0)
+            self.assertTrue(torch.equal(captured[-1], node.adjustable_sigmas(4, 0)))
+            RegisteredNode().execute(**common)
+            self.assertIs(captured[-1], preset)
+            self.assertEqual(prepare.call_args.args[0], node._SCHEDULE[0])
+            custom = torch.tensor([0.8, 0.4, 0])
+            RegisteredNode().execute(**common, refinement_sigma_schedule=node._SCHEDULE[2],
+                                     refine_sigmas=custom, refinement_steps=0, refinement_start=-1)
+            self.assertIs(prepare.call_args.args[1], custom)
+            self.assertIs(captured[-1], preset)
+
     def test_registered_audio_wrapper_all_output_combinations(self):
         # This is the same registration call made for every class by __init__.py.
         class RegisteredNode(node.NODE_CLASS_MAPPINGS["VTSMiniMaxH3ICRefine"]):

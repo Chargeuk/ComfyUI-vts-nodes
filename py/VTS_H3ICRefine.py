@@ -25,6 +25,9 @@ from vts_disk_latent import materialize_latents
 from VTS_H3SplitSampler import _av_samples
 from VTS_H3SplitSamplerIC import VTSMiniMaxH3SplitSamplerIC, _ACCEL, _SCHEDULE, prepare_ic_options
 from vts_h3_ic import AUDIO_MODES, refine
+from vts_h3_ic_time import adjustable_sigmas
+
+_ADJUSTABLE_SCHEDULE = "Built-in IC — adjustable"
 
 
 def _load_images(images):
@@ -54,6 +57,9 @@ def _load_images(images):
 @disk_latent_node(outputs=(0,), prefix="IC_Refine_VTS_Original",
                   separate_output=(1, 0, "IC_Refine_VTS_Refined"))
 class VTSMiniMaxH3ICRefine:
+    VTS_LATENT_WIDGETS_LAST = ("refinement_steps", "refinement_start")
+    VTS_AUDIO_WIDGETS_LAST = ("refinement_steps", "refinement_start")
+
     @classmethod
     def INPUT_TYPES(cls):
         existing = VTSMiniMaxH3SplitSamplerIC.INPUT_TYPES()["optional"]
@@ -62,11 +68,18 @@ class VTSMiniMaxH3ICRefine:
                  "refinement_sigma_schedule", "refine_sigmas", "refine_prompt", "silence_path",
                  "timestep_source", "timestep_cache", "canonical_basis_path")
         optional = {name: existing[name] for name in names}
+        optional["refinement_sigma_schedule"] = (_SCHEDULE + [_ADJUSTABLE_SCHEDULE], {
+            "default": _ADJUSTABLE_SCHEDULE,
+            "tooltip": "Adjustable uses refinement_steps and refinement_start; the 3-step and 4-step presets use their fixed published schedules. Custom uses the connected SIGMAS input."})
         optional["refine_seed"] = ("INT", {"default": 0, "min": 0, "max": 0xffffffffffffffff,
                                            "control_after_generate": True, "tooltip": "Independent IC sampling seed."})
         optional["latent_device_policy"] = (["Original", "CPU", "Specified"], {"default": "Original",
             "tooltip": "Device for returned Tensor latents; DiskLatent keeps its standard storage behavior."})
         optional["latent_device"] = ("STRING", {"default": "cpu", "tooltip": "Target device when device policy is Specified."})
+        optional["refinement_steps"] = ("INT", {"default": 3, "min": 1, "step": 1,
+            "tooltip": "Used only by the adjustable built-in schedule. Each step performs one model evaluation; 3 steps with start 1.00 matches the 3-step preset."})
+        optional["refinement_start"] = ("FLOAT", {"default": 1.0, "min": 0.0, "max": 1.0, "step": 0.01, "display": "slider",
+            "tooltip": "Used only by the adjustable built-in schedule. Start along the first interval of the five-point raw IC tail, independently of step count; 4 steps at 0.00 matches the 4-step preset."})
         return {"required": {
             "model": ("MODEL", {"tooltip": "MiniMax H3 model for the IC refinement pass."}),
             "clip": ("CLIP", {"tooltip": "H3 Qwen vision/text encoder for reference conditioning."}),
@@ -92,7 +105,8 @@ class VTSMiniMaxH3ICRefine:
                 hyperflow_lora="None", lms_lora="None", strength_ic=1.0, strength_lms=1.0,
                 additional_ic_acceleration=_ACCEL[0], refinement_sigma_schedule=_SCHEDULE[0], refine_sigmas=None,
                 refine_seed=0, refine_prompt="", silence_path="", timestep_source="", timestep_cache="",
-                canonical_basis_path="", latent_device_policy="Original", latent_device="cpu"):
+                canonical_basis_path="", latent_device_policy="Original", latent_device="cpu",
+                refinement_steps=3, refinement_start=1.0):
         if mode not in ("Refine", "Upscale & Refine"):
             raise ValueError(f"Unknown IC refine mode {mode!r}")
         if audio_mode not in ("Silence", "Input Audio"):
@@ -103,10 +117,14 @@ class VTSMiniMaxH3ICRefine:
                 raise ValueError("Upscale & Refine requires a latent upscale model")
             if upscale_width <= 0 or upscale_height <= 0 or upscale_width % 32 or upscale_height % 32:
                 raise ValueError("IC upscale width and height must be positive multiples of 32 pixels")
+        adjustable = refinement_sigma_schedule == _ADJUSTABLE_SCHEDULE
+        requested_sigmas = adjustable_sigmas(refinement_steps, refinement_start) if adjustable else None
         ic_sigmas, silence_path, timestep_source, timestep_cache, canonical_basis_path = prepare_ic_options(
-            refinement_sigma_schedule, refine_sigmas, helper_audio_mode, silence_path, additional_ic_acceleration,
+            _SCHEDULE[0] if adjustable else refinement_sigma_schedule, refine_sigmas, helper_audio_mode, silence_path, additional_ic_acceleration,
             timestep_source, timestep_cache, strength_lms, canonical_basis_path, ic_lora, hyperflow_lora,
             lms_lora, strength_ic)
+        if adjustable:
+            ic_sigmas = requested_sigmas
         disk_count = images.number_of_images if isinstance(images, DiskImage) else None
         images = _load_images(images)
         audio = materialize_audio(audio)

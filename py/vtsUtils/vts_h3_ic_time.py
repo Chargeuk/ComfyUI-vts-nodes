@@ -31,6 +31,22 @@ _RAW_GRID = (1.0, 0.931506, 0.839236, 0.703462, 0.5, 0.296538, 0.160764, 0.06849
 _TIME_NAMES = tuple(f"time_embedder.linear_{i}.{part}" for i in (1, 2) for part in ("weight", "bias"))
 
 
+def adjustable_sigmas(steps, start):
+    """Interpolate the unshifted IC tail, then apply the native shift-12 transform."""
+    if isinstance(steps, bool) or not isinstance(steps, int) or steps < 1:
+        raise ValueError("refinement_steps must be a positive integer")
+    if isinstance(start, bool) or not isinstance(start, (int, float)) or not math.isfinite(start) or not 0 <= start <= 1:
+        raise ValueError("refinement_start must be a finite number between 0 and 1")
+    raw = torch.tensor(_RAW_GRID[-5:], dtype=torch.float32)
+    coordinates = torch.linspace(float(start), 4.0, steps + 1, dtype=torch.float64)
+    lower = coordinates.floor().long()
+    upper = (lower + 1).clamp(max=4)
+    fraction = (coordinates - lower).to(dtype=raw.dtype)
+    interpolated = raw[lower] + (raw[upper] - raw[lower]) * fraction
+    shifted = 12 * interpolated / (1 + 11 * interpolated)
+    return select_sigmas("custom", shifted)
+
+
 def select_sigmas(schedule, custom_sigmas=None):
     if schedule in ("Built-in IC3", "Built-in IC4", "Built-in IC3 (default)", "up3", "up4"):
         raw = torch.tensor(_RAW_GRID, dtype=torch.float32)
