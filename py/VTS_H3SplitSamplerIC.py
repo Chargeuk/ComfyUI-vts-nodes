@@ -26,6 +26,33 @@ _ACCEL = ["Published recipe — HyperFlow", "No additional HyperFlow — experim
 _SCHEDULE = ["Built-in IC — 3 steps", "Built-in IC — 4 steps", "Custom — SIGMAS input"]
 
 
+def prepare_ic_options(refinement_sigma_schedule, refine_sigmas, audio_mode, silence_path,
+                       additional_ic_acceleration, timestep_source, timestep_cache,
+                       strength_lms, canonical_basis_path, ic_lora, hyperflow_lora, lms_lora, strength_ic):
+    schedule = {_SCHEDULE[0]: "up3", _SCHEDULE[1]: "up4", _SCHEDULE[2]: "custom"}.get(refinement_sigma_schedule)
+    if schedule is None:
+        raise ValueError(f"Unknown IC sigma schedule {refinement_sigma_schedule!r}")
+    if schedule == "custom":
+        logging.warning("[VTS IC] Custom sigma schedules have unverified IC quality")
+    ic_sigmas = select_sigmas(schedule, refine_sigmas if schedule == "custom" else None)
+    ic_paths.register_paths()
+    if audio_mode == AUDIO_MODES[0]:
+        if silence_path and silence_path != "None":
+            silence_path = ic_paths.resolve_file(ic_paths.SILENCE, silence_path, legacy_absolute=True)
+        else:
+            silence_path = ""
+    if additional_ic_acceleration == _ACCEL[0]:
+        timestep_source = (ic_paths.resolve_file(ic_paths.REFERENCE, timestep_source, legacy_absolute=True)
+                           if timestep_source and timestep_source != ic_paths.AUTO else "")
+        timestep_cache = (ic_paths.resolve_directory(ic_paths.TIMESTEPS, timestep_cache, legacy_absolute=True)
+                          if timestep_cache and timestep_cache != "None" else "")
+    if strength_lms:
+        canonical_basis_path = ic_paths.resolve_basis(canonical_basis_path)
+    preflight(ic_lora, hyperflow_lora, lms_lora, strength_ic, strength_lms,
+              additional_ic_acceleration, silence_path, timestep_source, timestep_cache, audio_mode)
+    return ic_sigmas, silence_path, timestep_source, timestep_cache, canonical_basis_path
+
+
 @disk_latent_node(inputs=("latent_image",), outputs=(0,), prefix="Split_Sampler_IC_VTS",
                   separate_output=(1, 0, "Split_Sampler_IC_VTS_Upscaled"))
 class VTSMiniMaxH3SplitSamplerIC:
@@ -93,27 +120,10 @@ class VTSMiniMaxH3SplitSamplerIC:
                 raise ValueError("IC refinement requires an upscaler, CLIP and video VAE")
             if upscale_width <= 0 or upscale_height <= 0 or upscale_width % 32 or upscale_height % 32:
                 raise ValueError("IC upscale width and height must be positive multiples of 32 pixels")
-            schedule = {_SCHEDULE[0]: "up3", _SCHEDULE[1]: "up4", _SCHEDULE[2]: "custom"}.get(refinement_sigma_schedule)
-            if schedule is None:
-                raise ValueError(f"Unknown IC sigma schedule {refinement_sigma_schedule!r}")
-            if schedule == "custom":
-                logging.warning("[VTS IC] Custom sigma schedules have unverified IC quality")
-            ic_sigmas = select_sigmas(schedule, refine_sigmas if schedule == "custom" else None)
-            ic_paths.register_paths()
-            if audio_mode == AUDIO_MODES[0]:
-                if silence_path and silence_path != "None":
-                    silence_path = ic_paths.resolve_file(ic_paths.SILENCE, silence_path, legacy_absolute=True)
-                else:
-                    silence_path = ""
-            if additional_ic_acceleration == _ACCEL[0]:
-                timestep_source = (ic_paths.resolve_file(ic_paths.REFERENCE, timestep_source, legacy_absolute=True)
-                                   if timestep_source and timestep_source != ic_paths.AUTO else "")
-                timestep_cache = (ic_paths.resolve_directory(ic_paths.TIMESTEPS, timestep_cache, legacy_absolute=True)
-                                  if timestep_cache and timestep_cache != "None" else "")
-            if strength_lms:
-                canonical_basis_path = ic_paths.resolve_basis(canonical_basis_path)
-            preflight(ic_lora, hyperflow_lora, lms_lora, strength_ic, strength_lms,
-                      additional_ic_acceleration, silence_path, timestep_source, timestep_cache, audio_mode)
+            ic_sigmas, silence_path, timestep_source, timestep_cache, canonical_basis_path = prepare_ic_options(
+                refinement_sigma_schedule, refine_sigmas, audio_mode, silence_path, additional_ic_acceleration,
+                timestep_source, timestep_cache, strength_lms, canonical_basis_path, ic_lora, hyperflow_lora,
+                lms_lora, strength_ic)
         logging.info("[VTS IC] Starting two-stage draft sampling; switch after step %d", split_step)
         first_pass = VTSMiniMaxH3SplitSampler.sample._vts_latent_original
         original, _ = first_pass(self, model, positive, negative, latent_image, sampler, sigmas, split_step,

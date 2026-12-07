@@ -1,0 +1,124 @@
+"""Refine an existing video and soundtrack using the native H3 IC pipeline."""
+
+import os
+import sys
+
+import torch
+import comfy.nested_tensor
+import nodes
+from comfy_extras.nodes_minimax_h3 import (
+    MiniMaxH3LatentUpscaleWithModel, _encode_ref_audio, temporal_shape,
+)
+
+_node_dir = os.path.dirname(__file__)
+if _node_dir not in sys.path:
+    sys.path.append(_node_dir)
+_utils = os.path.join(_node_dir, "vtsUtils")
+if _utils not in sys.path:
+    sys.path.append(_utils)
+from vtsUtils import DiskImage
+from vts_disk_audio import materialize_audio
+from vts_latent_nodes import disk_latent_node
+from vts_disk_latent import materialize_latents
+from VTS_H3SplitSampler import _av_samples
+from VTS_H3SplitSamplerIC import VTSMiniMaxH3SplitSamplerIC, _ACCEL, _SCHEDULE, prepare_ic_options
+from vts_h3_ic import AUDIO_MODES, refine
+
+
+@disk_latent_node(outputs=(0,), prefix="IC_Refine_VTS_Original",
+                  separate_output=(1, 0, "IC_Refine_VTS_Refined"))
+class VTSMiniMaxH3ICRefine:
+    @classmethod
+    def INPUT_TYPES(cls):
+        existing = VTSMiniMaxH3SplitSamplerIC.INPUT_TYPES()["optional"]
+        names = ("upscale_model", "upscale_width", "upscale_height", "ic_lora", "hyperflow_lora",
+                 "lms_lora", "strength_ic", "strength_lms", "additional_ic_acceleration",
+                 "refinement_sigma_schedule", "refine_sigmas", "refine_prompt", "silence_path",
+                 "timestep_source", "timestep_cache", "canonical_basis_path")
+        optional = {name: existing[name] for name in names}
+        optional["refine_seed"] = ("INT", {"default": 0, "min": 0, "max": 0xffffffffffffffff,
+                                           "control_after_generate": True, "tooltip": "Independent IC sampling seed."})
+        optional["latent_device_policy"] = (["Original", "CPU", "Specified"], {"default": "Original",
+            "tooltip": "Device for returned Tensor latents; DiskLatent keeps its standard storage behavior."})
+        optional["latent_device"] = ("STRING", {"default": "cpu", "tooltip": "Target device when device policy is Specified."})
+        return {"required": {
+            "model": ("MODEL", {"tooltip": "MiniMax H3 model for the IC refinement pass."}),
+            "clip": ("CLIP", {"tooltip": "H3 Qwen vision/text encoder for reference conditioning."}),
+            "video_vae": ("VAE", {"tooltip": "H3 video VAE with encoder and decoder."}),
+            "audio_vae": ("VAE", {"tooltip": "H3 audio VAE used to encode the supplied soundtrack."}),
+            "images": ("IMAGE", {"tooltip": "Ordered video frames at 24 fps. Frame count must be 5 + a multiple of 17; no frames are trimmed or padded. DiskImage is supported."}),
+            "audio": ("AUDIO", {"tooltip": "Soundtrack to encode and retain in both outputs. DiskAudio is supported."}),
+            "mode": (["Refine", "Upscale & Refine"], {"default": "Refine", "tooltip": "Refine at input resolution, or first apply the learned H3 latent upscaler."}),
+            "audio_mode": (["Silence", "Input Audio"], {"default": "Silence", "tooltip": "Sampling context only; both outputs retain the supplied encoded audio."}),
+        }, "optional": optional}
+
+    RETURN_TYPES = ("LATENT", "LATENT")
+    RETURN_NAMES = ("original_latent", "refined_latent")
+    OUTPUT_TOOLTIPS = ("Encoded input video and audio before refinement.",
+                       "Refined video and the same encoded input audio.")
+    FUNCTION = "execute"
+    CATEGORY = "VTS/sampling"
+    DESCRIPTION = "Encode an existing H3 video and soundtrack, then run one IC refinement pass."
+
+    def execute(self, model, clip, video_vae, audio_vae, images, audio, mode="Refine", audio_mode="Silence",
+                upscale_model=None, upscale_width=2560, upscale_height=1440, ic_lora="None",
+                hyperflow_lora="None", lms_lora="None", strength_ic=1.0, strength_lms=1.0,
+                additional_ic_acceleration=_ACCEL[0], refinement_sigma_schedule=_SCHEDULE[0], refine_sigmas=None,
+                refine_seed=0, refine_prompt="", silence_path="", timestep_source="", timestep_cache="",
+                canonical_basis_path="", latent_device_policy="Original", latent_device="cpu"):
+        if mode not in ("Refine", "Upscale & Refine"):
+            raise ValueError(f"Unknown IC refine mode {mode!r}")
+        if audio_mode not in ("Silence", "Input Audio"):
+            raise ValueError(f"Unknown IC audio mode {audio_mode!r}")
+        helper_audio_mode = AUDIO_MODES[0 if audio_mode == "Silence" else 1]
+        if mode == "Upscale & Refine":
+            if upscale_model is None:
+                raise ValueError("Upscale & Refine requires a latent upscale model")
+            if upscale_width <= 0 or upscale_height <= 0 or upscale_width % 32 or upscale_height % 32:
+                raise ValueError("IC upscale width and height must be positive multiples of 32 pixels")
+        ic_sigmas, silence_path, timestep_source, timestep_cache, canonical_basis_path = prepare_ic_options(
+            refinement_sigma_schedule, refine_sigmas, helper_audio_mode, silence_path, additional_ic_acceleration,
+            timestep_source, timestep_cache, strength_lms, canonical_basis_path, ic_lora, hyperflow_lora,
+            lms_lora, strength_ic)
+        images = images.materialize() if isinstance(images, DiskImage) else images
+        audio = materialize_audio(audio)
+        if not isinstance(images, torch.Tensor) or images.ndim != 4 or images.shape[0] == 0 or images.shape[-1] != 3:
+            raise ValueError("IC Refine requires nonempty RGB IMAGE frames [frames, height, width, 3]")
+        count, height, width, _ = images.shape
+        aligned, expected_t, _ = temporal_shape(count)
+        if count != aligned:
+            raise ValueError(f"IC Refine received {count} frames; the native H3 video VAE requires 5 + 17k frames (next valid count: {aligned}) to retain every frame")
+        if height < 32 or width < 32 or height % 32 or width % 32:
+            raise ValueError("IC Refine input width and height must be positive multiples of 32 pixels")
+        if any(not torch.isfinite(frame).all() for frame in images):
+            raise ValueError("IC Refine images contain non-finite values")
+        if not isinstance(audio, dict) or not isinstance(audio.get("waveform"), torch.Tensor):
+            raise ValueError("IC Refine requires AUDIO with a waveform tensor and sample rate")
+        wave = audio["waveform"]
+        if wave.ndim != 3 or wave.shape[0] != 1 or wave.shape[1] not in (1, 2) or wave.shape[2] == 0 or not torch.isfinite(wave).all():
+            raise ValueError("IC Refine audio must be finite [1, 1 or 2 channels, samples] with nonempty samples")
+        if not isinstance(audio.get("sample_rate"), int) or audio["sample_rate"] <= 0:
+            raise ValueError("IC Refine audio sample_rate must be a positive integer")
+        # The native H3 encoders allocate their own normalized/padded inputs.
+        video = video_vae.encode(images)
+        sound, _ = _encode_ref_audio(audio_vae, audio)
+        if not isinstance(video, torch.Tensor) or tuple(video.shape) != (1, 24, expected_t, height // 16, width // 16):
+            raise ValueError(f"Video VAE returned incompatible H3 latent shape {getattr(video, 'shape', None)}; expected (1, 24, {expected_t}, {height // 16}, {width // 16})")
+        if not isinstance(sound, torch.Tensor) or sound.ndim != 4 or tuple(sound.shape[:3]) != (1, 32, 2) or sound.shape[-1] == 0:
+            raise ValueError(f"Audio VAE returned incompatible H3 latent shape {getattr(sound, 'shape', None)}")
+        original = {"samples": comfy.nested_tensor.NestedTensor((video, sound))}
+        # The IC sampler may mutate target tensors, so neither path can share the original.
+        target = {"samples": comfy.nested_tensor.NestedTensor((video.clone(), sound.clone()))}
+        if mode == "Upscale & Refine":
+            target = MiniMaxH3LatentUpscaleWithModel.execute(upscale_model, target, upscale_width, upscale_height)[0]
+        _av_samples(target)
+        result = refine(model, original, target, clip, video_vae, ic_lora, hyperflow_lora, lms_lora,
+                        strength_ic, strength_lms, additional_ic_acceleration, ic_sigmas, refine_seed,
+                        refine_prompt, silence_path, timestep_source, timestep_cache, canonical_basis_path,
+                        audio_vae, helper_audio_mode)
+        return (materialize_latents(original, latent_device_policy, latent_device),
+                materialize_latents(result, latent_device_policy, latent_device))
+
+
+NODE_CLASS_MAPPINGS = {"VTSMiniMaxH3ICRefine": VTSMiniMaxH3ICRefine}
+NODE_DISPLAY_NAME_MAPPINGS = {"VTSMiniMaxH3ICRefine": "IC Refine VTS (MiniMax H3)"}
