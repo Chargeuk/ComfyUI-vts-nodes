@@ -187,7 +187,8 @@ def _validate_body_inputs(dynprompt, body):
             schema, _, _ = _io.get_finalized_class_inputs(schema, info["inputs"])
         for name, value in info["inputs"].items():
             _, _, options = get_input_info(node_class, name, schema)
-            if is_link(value) and options and options.get("lazy"):
+            # External links are captured eagerly, so they cannot retain lazy semantics.
+            if is_link(value) and value[0] not in body and options and options.get("lazy"):
                 raise ValueError("VTS loop does not yet support connected lazy body input %s.%s. Move the choice upstream and carry the selected value." % (node_id, name))
 
 
@@ -273,7 +274,7 @@ class VTSMemoryAwareLoopStart(_ExecutionNode):
             outputs=[FLOW.Output("flow"), io.Int.Output("index"), VALUES.Output("values")],
             hidden=[io.Hidden.unique_id, io.Hidden.dynprompt], accept_all_inputs=True,
             not_idempotent=True, is_output_node=True, enable_expand=True,
-            description="Carry named values through a loop. Use Loop Value to read item0, item1, etc. External linked inputs are captured once at loop entry; connected lazy body inputs are not supported.")
+            description="Carry named values through a loop. Use Loop Value to read item0, item1, etc. External linked inputs are captured once at loop entry; lazy body inputs must be linked within the loop.")
 
     @classmethod
     def INPUT_TYPES(cls):

@@ -100,6 +100,43 @@ class LazyBody(Body):
         return []
 
 
+class IterationChoice:
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {"index": ("INT",)}}
+    RETURN_TYPES = ("BOOLEAN",)
+    FUNCTION = "execute"
+    def execute(self, index):
+        return (index < 2,)
+
+
+class FrameLookup:
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {"index": ("INT",), "next_frame": ("BOOLEAN",)}}
+    RETURN_TYPES = ("INT",)
+    FUNCTION = "execute"
+    def execute(self, index, next_frame):
+        EVENTS.append(("frame", index, next_frame))
+        if next_frame and index == 2:
+            raise RuntimeError("next frame is unavailable on the final iteration")
+        return (index + 1 if next_frame else index,)
+
+
+class LazySwitch:
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {"condition": ("BOOLEAN",),
+            "on_true": ("*", {"lazy": True}), "on_false": ("*", {"lazy": True})}}
+    RETURN_TYPES = ("*",)
+    FUNCTION = "execute"
+    def check_lazy_status(self, condition, on_true=None, on_false=None):
+        return ["on_true"] if condition and on_true is None else (
+            ["on_false"] if not condition and on_false is None else [])
+    def execute(self, condition, on_true=None, on_false=None):
+        return (on_true if condition else on_false,)
+
+
 class Server:
     client_id = None
     last_node_id = None
@@ -109,7 +146,9 @@ class Server:
 
 nodes.NODE_CLASS_MAPPINGS.update({"TestLoopSource": Source, "TestLoopBody": Body,
     "TestLoopSink": Sink, "TestLoopBarrier": Barrier, "TestLoopFailure": Failure,
-    "TestLoopCancelled": Cancelled, "TestLoopLazyBody": LazyBody})
+    "TestLoopCancelled": Cancelled, "TestLoopLazyBody": LazyBody,
+    "TestLoopIterationChoice": IterationChoice, "TestLoopFrameLookup": FrameLookup,
+    "TestLoopLazySwitch": LazySwitch})
 
 
 def node(kind, **inputs):
@@ -277,6 +316,27 @@ class SchedulerTests(unittest.TestCase):
                 self.assertFalse(executor.success)
                 self.assertFalse(loop._LIFECYCLE.runs)
                 self.assertIsNone(loop._LIFECYCLE.context.get())
+
+    def test_internal_lazy_switch_skips_unselected_frame(self):
+        for mode in (execution.CacheType.NONE, execution.CacheType.RAM_PRESSURE):
+            with self.subTest(mode=mode):
+                EVENTS.clear()
+                RESULTS.clear()
+                graph = {
+                    "start": node(loop.START, total=3),
+                    "choice": node("TestLoopIterationChoice", index=["start", 1]),
+                    "next": node("TestLoopFrameLookup", index=["start", 1], next_frame=True),
+                    "current": node("TestLoopFrameLookup", index=["start", 1], next_frame=False),
+                    "switch": node("TestLoopLazySwitch", condition=["choice", 0],
+                                   on_true=["next", 0], on_false=["current", 0]),
+                    "end": node(loop.END, flow=["start", 0], **{"values.item0": ["switch", 0]}),
+                    "final": node(loop.VALUE, values=["end", 0], key="item0"),
+                    "sink": node("TestLoopSink", value=["final", 0]),
+                }
+                self.run_prompt(graph, mode)
+                self.assertEqual([event for event in EVENTS if event[0] == "frame"],
+                                 [("frame", 0, True), ("frame", 1, True), ("frame", 2, False)])
+                self.assertEqual(RESULTS, [2])
 
     def test_lazy_body_rejected_before_unused_source(self):
         graph = prompt()
