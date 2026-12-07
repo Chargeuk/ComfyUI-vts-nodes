@@ -58,7 +58,7 @@ class RegisteredICRefineTests(unittest.TestCase):
             for first in ("Tensor", "DiskLatent"):
                 for second in ("Tensor", "DiskLatent"):
                     with self.subTest(original=first, refined=second):
-                        original, refined = cls().execute(
+                        original, refined, frame_count = cls().execute(
                             model=object(), clip=object(), video_vae=VideoVAE(), audio_vae=AudioVAE(),
                             images=torch.ones(5, 32, 32, 3), audio=audio, mode="Refine",
                             audio_mode="Input Audio", latent_return_type=first, latent_output_dir=directory,
@@ -66,6 +66,7 @@ class RegisteredICRefineTests(unittest.TestCase):
                             refined_latent_output_dir=directory, refined_latent_prefix="refined_case",
                             latent_device_policy="Specified", latent_device="cpu",
                             audio_device_policy="CPU")
+                        self.assertEqual(frame_count, 5)
                         self.assertEqual(isinstance(original, DiskLatent), first == "DiskLatent")
                         self.assertEqual(isinstance(refined, DiskLatent), second == "DiskLatent")
                         if isinstance(original, DiskLatent):
@@ -112,11 +113,12 @@ class RegisteredICRefineTests(unittest.TestCase):
             mock.patch.object(audio_vae, "encode", wraps=audio_vae.encode) as encode,
             mock.patch.object(node, "refine", side_effect=lambda *args: args[2]),
         ):
-            original, refined = RegisteredNode().execute(
+            original, refined, frame_count = RegisteredNode().execute(
                 model=object(), clip=object(), video_vae=VideoVAE(), audio_vae=audio_vae,
                 images=torch.ones(5, 32, 32, 3), audio=audio, mode="Refine",
                 audio_mode="Input Audio", latent_return_type="Tensor",
                 refined_latent_return_type="Tensor")
+            self.assertEqual(frame_count, 5)
             self.assertEqual(audio.loads, 1)
             self.assertTrue(torch.equal(encode.call_args.args[0], waveform.movedim(1, -1)))
             self.assertTrue(torch.equal(original["samples"].tensors[1], refined["samples"].tensors[1]))
@@ -130,6 +132,85 @@ class RegisteredICRefineTests(unittest.TestCase):
                         model=object(), clip=object(), video_vae=VideoVAE(), audio_vae=audio_vae,
                         images=torch.ones(5, 32, 32, 3), audio=invalid, mode="Refine",
                         audio_mode="Input Audio")
+
+
+    def test_padding_preserves_frames_and_soundtrack(self):
+        class RegisteredNode(node.NODE_CLASS_MAPPINGS["VTSMiniMaxH3ICRefine"]):
+            pass
+
+        class InspectVideoVAE:
+            def encode(self, frames):
+                self.frames = frames.clone()
+                latent_t = node.temporal_shape(frames.shape[0])[1]
+                return torch.full((1, 24, latent_t, 2, 2), 2.0)
+
+        class InspectAudioVAE(AudioVAE):
+            def encode(self, waveform):
+                self.waveform = waveform.clone()
+                return super().encode(waveform)
+
+        disk_audio_node(RegisteredNode, prefix="VTSMiniMaxH3ICRefine")
+        wave = torch.arange(200, dtype=torch.float32).reshape(1, 2, 100)
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            mock.patch.object(node, "prepare_ic_options",
+                              return_value=(torch.tensor([0.5, 0]), "", "", "", "")),
+            mock.patch.object(node, "refine", side_effect=lambda *args: args[2]),
+            mock.patch.object(node.MiniMaxH3LatentUpscaleWithModel, "execute",
+                              side_effect=lambda model, target, width, height: (target,)),
+        ):
+            for count, aligned in ((1, 5), (5, 5), (6, 22), (247, 260)):
+                for mode in ("Refine", "Upscale & Refine"):
+                    with self.subTest(count=count, mode=mode):
+                        frames = torch.arange(count, dtype=torch.float32).reshape(count, 1, 1, 1).expand(-1, 32, 32, 3).clone()
+                        video_vae, audio_vae = InspectVideoVAE(), InspectAudioVAE()
+                        original, refined, frame_count = RegisteredNode().execute(
+                            model=object(), clip=object(), video_vae=video_vae, audio_vae=audio_vae,
+                            images=frames, audio={"waveform": wave, "sample_rate": 32000},
+                            mode=mode, audio_mode="Input Audio", upscale_model=object(),
+                            latent_return_type="DiskLatent", latent_output_dir=directory,
+                            refined_latent_return_type="Tensor")
+                        self.assertEqual(frame_count, count)
+                        self.assertEqual(video_vae.frames.shape[0], aligned)
+                        self.assertTrue(torch.equal(video_vae.frames[:count], frames))
+                        if count < aligned:
+                            self.assertTrue(torch.equal(video_vae.frames[count:],
+                                frames[-1:].expand(aligned - count, -1, -1, -1)))
+                        self.assertTrue(torch.equal(audio_vae.waveform, wave.movedim(1, -1)))
+                        self.assertTrue(torch.equal(original.materialize()["samples"].tensors[1],
+                                                    refined["samples"].tensors[1]))
+
+    def test_padded_disk_image_uses_bounded_reads(self):
+        class RegisteredNode(node.NODE_CLASS_MAPPINGS["VTSMiniMaxH3ICRefine"]):
+            pass
+
+        class InspectVideoVAE:
+            def encode(self, frames):
+                self.frames = frames.clone()
+                return torch.zeros(1, 24, 7, 2, 2)
+
+        disk_audio_node(RegisteredNode, prefix="VTSMiniMaxH3ICRefine")
+        frames = torch.arange(6, dtype=torch.float32).reshape(6, 1, 1, 1).expand(-1, 32, 32, 3).clone()
+        disk = node.DiskImage("frames", 0, 6, "unused", "png", frames)
+        reads = []
+        def materialize(start=0, count=None):
+            reads.append((start, count))
+            return frames[start:start + count]
+        vae = InspectVideoVAE()
+        with (
+            mock.patch.object(disk, "materialize", side_effect=materialize),
+            mock.patch.object(node, "prepare_ic_options",
+                              return_value=(torch.tensor([0.5, 0]), "", "", "", "")),
+            mock.patch.object(node, "refine", side_effect=lambda *args: args[2]),
+        ):
+            _, _, count = RegisteredNode().execute(
+                model=object(), clip=object(), video_vae=vae, audio_vae=AudioVAE(),
+                images=disk, audio={"waveform": torch.ones(1, 2, 100), "sample_rate": 32000},
+                mode="Refine", audio_mode="Input Audio")
+        self.assertEqual(count, 6)
+        self.assertEqual(reads, [(0, 1), (1, 5)])
+        self.assertTrue(torch.equal(vae.frames[:6], frames))
+        self.assertTrue(torch.equal(vae.frames[6:], frames[-1:].expand(16, -1, -1, -1)))
 
 
 if __name__ == "__main__":

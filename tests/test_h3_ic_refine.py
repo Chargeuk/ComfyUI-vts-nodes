@@ -67,7 +67,8 @@ def test_modes_preserve_inputs_and_original(monkeypatch, mode, audio_mode, expec
     monkeypatch.setattr(node.MiniMaxH3LatentUpscaleWithModel, "execute", upscale)
     data = inputs()
     data.update(mode=mode, audio_mode=audio_mode, upscale_model="upscaler", upscale_width=64, upscale_height=32)
-    original, refined = node.VTSMiniMaxH3ICRefine().execute(**data)
+    original, refined, count = node.VTSMiniMaxH3ICRefine().execute(**data)
+    assert count == 5
     assert len(seen) == 1
     assert len(upscaled) == (mode == "Upscale & Refine")
     assert seen[0][12:14] == (42, "detail")
@@ -82,19 +83,17 @@ def test_modes_preserve_inputs_and_original(monkeypatch, mode, audio_mode, expec
 @pytest.mark.parametrize("first,second", [("DiskLatent", "Tensor"), ("Tensor", "DiskLatent")])
 def test_independent_disk_outputs(monkeypatch, tmp_path, first, second):
     patch_pipeline(monkeypatch)
-    original, refined = node.VTSMiniMaxH3ICRefine().execute(
+    original, refined, count = node.VTSMiniMaxH3ICRefine().execute(
         **inputs(), latent_return_type=first, latent_output_dir=str(tmp_path),
         refined_latent_return_type=second, refined_latent_output_dir=str(tmp_path))
+    assert count == 5
     assert isinstance(original, DiskLatent) == (first == "DiskLatent")
     assert isinstance(refined, DiskLatent) == (second == "DiskLatent")
 
 
-def test_rejects_unrepresentable_frames_and_spatial_crop(monkeypatch):
+def test_rejects_spatial_crop(monkeypatch):
     patch_pipeline(monkeypatch)
     data = inputs()
-    data["images"] = torch.zeros(6, 32, 32, 3)
-    with pytest.raises(ValueError, match=r"5 \+ 17k"):
-        node.VTSMiniMaxH3ICRefine().execute(**data)
     data["images"] = torch.zeros(5, 33, 32, 3)
     with pytest.raises(ValueError, match="multiples of 32"):
         node.VTSMiniMaxH3ICRefine().execute(**data)
@@ -109,6 +108,7 @@ def test_disk_image_and_audio_inputs(monkeypatch, tmp_path):
     monkeypatch.setattr(node.DiskImage, "materialize", lambda self: frames)
     data["images"] = disk_images
     data["audio"] = save_audio(data["audio"], output_dir=str(tmp_path), format="Exact")
-    original, refined = node.VTSMiniMaxH3ICRefine().execute(**data)
+    original, refined, count = node.VTSMiniMaxH3ICRefine().execute(**data)
+    assert count == 5
     assert original["samples"].tensors[0].shape == (1, 24, 2, 2, 2)
     assert torch.equal(original["samples"].tensors[1], refined["samples"].tensors[1])

@@ -1,6 +1,7 @@
 """Refine an existing video and soundtrack using the native H3 IC pipeline."""
 
 from collections.abc import Mapping
+import logging
 import os
 import sys
 
@@ -26,6 +27,30 @@ from VTS_H3SplitSamplerIC import VTSMiniMaxH3SplitSamplerIC, _ACCEL, _SCHEDULE, 
 from vts_h3_ic import AUDIO_MODES, refine
 
 
+def _load_images(images):
+    """Load a padded DiskImage in bounded chunks to avoid a second full clip."""
+    if not isinstance(images, DiskImage):
+        return images
+    count = images.number_of_images
+    if not isinstance(count, int) or count < 1 or temporal_shape(count)[0] == count:
+        return images.materialize()
+    first = images.materialize(0, 1)
+    if not isinstance(first, torch.Tensor) or first.ndim != 4 or first.shape[0] != 1 or first.shape[-1] != 3:
+        raise ValueError("IC Refine requires nonempty RGB IMAGE frames [frames, height, width, 3]")
+    aligned = temporal_shape(count)[0]
+    result = first.new_empty((aligned, *first.shape[1:]))
+    result[:1].copy_(first)
+    for start in range(1, count, 8):
+        end = min(start + 8, count)
+        chunk = images.materialize(start, end - start)
+        if (not isinstance(chunk, torch.Tensor) or chunk.ndim != 4
+                or chunk.shape[0] != end - start or tuple(chunk.shape[1:]) != tuple(first.shape[1:])):
+            raise ValueError("IC Refine DiskImage frames must have matching RGB dimensions")
+        result[start:end].copy_(chunk)
+    result[count:].copy_(result[count - 1:count].expand(aligned - count, -1, -1, -1))
+    return result
+
+
 @disk_latent_node(outputs=(0,), prefix="IC_Refine_VTS_Original",
                   separate_output=(1, 0, "IC_Refine_VTS_Refined"))
 class VTSMiniMaxH3ICRefine:
@@ -47,16 +72,17 @@ class VTSMiniMaxH3ICRefine:
             "clip": ("CLIP", {"tooltip": "H3 Qwen vision/text encoder for reference conditioning."}),
             "video_vae": ("VAE", {"tooltip": "H3 video VAE with encoder and decoder."}),
             "audio_vae": ("VAE", {"tooltip": "H3 audio VAE used to encode the supplied soundtrack."}),
-            "images": ("IMAGE", {"tooltip": "Ordered video frames at 24 fps. Frame count must be 5 + a multiple of 17; no frames are trimmed or padded. DiskImage is supported."}),
+            "images": ("IMAGE", {"tooltip": "Ordered video frames at 24 fps. The final frame is repeated as needed to reach the native H3 frame count; original_frame_count allows trimming after decoding. DiskImage is supported."}),
             "audio": ("AUDIO", {"tooltip": "Soundtrack to encode and retain in both outputs. DiskAudio is supported."}),
             "mode": (["Refine", "Upscale & Refine"], {"default": "Refine", "tooltip": "Refine at input resolution, or first apply the learned H3 latent upscaler."}),
             "audio_mode": (["Silence", "Input Audio"], {"default": "Silence", "tooltip": "Sampling context only; both outputs retain the supplied encoded audio."}),
         }, "optional": optional}
 
-    RETURN_TYPES = ("LATENT", "LATENT")
-    RETURN_NAMES = ("original_latent", "refined_latent")
+    RETURN_TYPES = ("LATENT", "LATENT", "INT")
+    RETURN_NAMES = ("original_latent", "refined_latent", "original_frame_count")
     OUTPUT_TOOLTIPS = ("Encoded input video and audio before refinement.",
-                       "Refined video and the same encoded input audio.")
+                       "Refined video and the same encoded input audio.",
+                       "Number of supplied frames before any padding; use to trim decoded video.")
     FUNCTION = "execute"
     CATEGORY = "VTS/sampling"
     DESCRIPTION = "Encode an existing H3 video and soundtrack, then run one IC refinement pass."
@@ -81,14 +107,14 @@ class VTSMiniMaxH3ICRefine:
             refinement_sigma_schedule, refine_sigmas, helper_audio_mode, silence_path, additional_ic_acceleration,
             timestep_source, timestep_cache, strength_lms, canonical_basis_path, ic_lora, hyperflow_lora,
             lms_lora, strength_ic)
-        images = images.materialize() if isinstance(images, DiskImage) else images
+        disk_count = images.number_of_images if isinstance(images, DiskImage) else None
+        images = _load_images(images)
         audio = materialize_audio(audio)
         if not isinstance(images, torch.Tensor) or images.ndim != 4 or images.shape[0] == 0 or images.shape[-1] != 3:
             raise ValueError("IC Refine requires nonempty RGB IMAGE frames [frames, height, width, 3]")
-        count, height, width, _ = images.shape
+        loaded_count, height, width, _ = images.shape
+        count = disk_count if isinstance(disk_count, int) and disk_count > 0 else loaded_count
         aligned, expected_t, _ = temporal_shape(count)
-        if count != aligned:
-            raise ValueError(f"IC Refine received {count} frames; the native H3 video VAE requires 5 + 17k frames (next valid count: {aligned}) to retain every frame")
         if height < 32 or width < 32 or height % 32 or width % 32:
             raise ValueError("IC Refine input width and height must be positive multiples of 32 pixels")
         if any(not torch.isfinite(frame).all() for frame in images):
@@ -100,6 +126,11 @@ class VTSMiniMaxH3ICRefine:
             raise ValueError("IC Refine audio must be finite [1, 1 or 2 channels, samples] with nonempty samples")
         if not isinstance(audio.get("sample_rate"), int) or audio["sample_rate"] <= 0:
             raise ValueError("IC Refine audio sample_rate must be a positive integer")
+        if count != aligned:
+            logging.info("[VTS IC] Repeating final frame to pad %d input frames to %d", count, aligned)
+            # DiskImage was loaded directly into its padded destination.
+            if loaded_count == count:
+                images = torch.cat((images, images[-1:].expand(aligned - count, -1, -1, -1)), dim=0)
         # The native H3 encoders allocate their own normalized/padded inputs.
         video = video_vae.encode(images)
         sound, _ = _encode_ref_audio(audio_vae, audio)
@@ -118,7 +149,7 @@ class VTSMiniMaxH3ICRefine:
                         refine_prompt, silence_path, timestep_source, timestep_cache, canonical_basis_path,
                         audio_vae, helper_audio_mode)
         return (materialize_latents(original, latent_device_policy, latent_device),
-                materialize_latents(result, latent_device_policy, latent_device))
+                materialize_latents(result, latent_device_policy, latent_device), count)
 
 
 NODE_CLASS_MAPPINGS = {"VTSMiniMaxH3ICRefine": VTSMiniMaxH3ICRefine}
