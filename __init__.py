@@ -19,6 +19,9 @@ NODE_DISPLAY_NAME_MAPPINGS = {}
 
 if init():
     py = get_ext_dir("py")
+    # Allow bare sibling imports regardless of node discovery order.
+    if py not in sys.path:
+        sys.path.append(py)
     files = glob.glob(os.path.join(py, "*.py"), recursive=False)
     for file in files:
         name = os.path.splitext(file)[0]
