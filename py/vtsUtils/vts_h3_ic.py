@@ -285,7 +285,7 @@ def _reference(clip, vae, draft, width, height, prompt, reference_frames=None):
 def refine(model, draft, upscaled, clip, vae, ic_lora, hyperflow_lora, lms_lora,
            strength_ic, strength_lms, acceleration, sigmas, seed, prompt,
            silence_path, timestep_source, timestep_cache, canonical_basis_path, audio_vae=None,
-           audio_mode=AUDIO_MODES[0], *, iterations=1, reference_frames=None):
+           audio_mode=AUDIO_MODES[0], *, iterations=1, reference_frames=None, feedback=None):
     _validate_audio_mode(audio_mode)
     if not isinstance(iterations, int) or isinstance(iterations, bool) or iterations < 1:
         raise ValueError("IC iterations must be a positive integer")
@@ -397,6 +397,13 @@ def refine(model, draft, upscaled, clip, vae, ic_lora, hyperflow_lora, lms_lora,
                 if result.tensors[0].shape != target_video.shape or not torch.isfinite(result.tensors[0]).all():
                     raise ValueError("IC sampler returned an incompatible or non-finite video latent")
                 current_video = result.tensors[0]
+                if feedback is not None and iteration + 1 < iterations:
+                    next_reference, next_frames = feedback(current_video)
+                    conditioning = _reference(clip, vae, next_reference,
+                                              target_video.shape[-1] * 16, target_video.shape[-2] * 16,
+                                              prompt, reference_frames=next_frames)
+                    # Conditioning may retain its reference tensor across in-place sampling.
+                    current_video = current_video.clone()
         out = upscaled.copy()
         out["samples"] = comfy.nested_tensor.NestedTensor((current_video, audio))
         return out

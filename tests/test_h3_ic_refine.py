@@ -39,7 +39,7 @@ def inputs():
     return dict(model=object(), clip=object(), video_vae=VideoVAE(), audio_vae=AudioVAE(),
                 images=torch.ones(5, 32, 32, 3),
                 audio={"waveform": torch.ones(1, 2, 100), "sample_rate": 32000},
-                mode="Refine", audio_mode="Input Audio", refine_seed=42, refine_prompt="detail")
+                audio_mode="Input Audio", refine_seed=42, refine_prompt="detail")
 
 
 def patch_pipeline(monkeypatch):
@@ -66,7 +66,8 @@ def test_modes_preserve_inputs_and_original(monkeypatch, mode, audio_mode, expec
         return (target,)
     monkeypatch.setattr(node.MiniMaxH3LatentUpscaleWithModel, "execute", upscale)
     data = inputs()
-    data.update(mode=mode, audio_mode=audio_mode, upscale_model="upscaler", upscale_width=64, upscale_height=32)
+    data.update(refine_passes=int(mode == "Refine"), upscale_refine_passes=int(mode != "Refine"),
+                audio_mode=audio_mode, upscale_model="upscaler", upscale_width=64, upscale_height=32)
     original, refined, count = node.VTSMiniMaxH3ICRefine().execute(**data)
     assert count == 5
     assert len(seen) == 1
@@ -112,3 +113,87 @@ def test_disk_image_and_audio_inputs(monkeypatch, tmp_path):
     assert count == 5
     assert original["samples"].tensors[0].shape == (1, 24, 2, 2, 2)
     assert torch.equal(original["samples"].tensors[1], refined["samples"].tensors[1])
+
+
+def test_feedback_stages_use_selected_reference_and_upscale_once(monkeypatch):
+    data = inputs()
+    events = []
+    stage_calls = []
+    class DecodeVAE(VideoVAE):
+        def decode_tiled(self, latent, **kwargs):
+            events.append(("decode", float(latent[0, 0, 0, 0, 0])))
+            return torch.full((5, 32, 32, 3), float(latent[0, 0, 0, 0, 0]))
+    data["video_vae"] = DecodeVAE()
+    monkeypatch.setattr(node, "prepare_ic_options", lambda *a: (None, "", "", "", ""))
+    def fake_refine(*a, **kw):
+        stage_calls.append(kw["iterations"])
+        reference = a[1]
+        frames = kw["reference_frames"]
+        target = a[2]["samples"].tensors[0]
+        for index in range(kw["iterations"]):
+            events.append(("sample", float(reference["samples"].tensors[0].flatten()[0]),
+                           float(target.flatten()[0]), len(a[11]), float(frames.flatten()[0])))
+            target.add_(1)
+            if kw["feedback"] is not None and index + 1 < kw["iterations"]:
+                reference, frames = kw["feedback"](target)
+                target = target.clone()
+        return {"samples": NestedTensor((target, a[1]["samples"].tensors[1]))}
+    def upscale(model, target, width, height):
+        events.append(("upscale", float(target["samples"].tensors[0].flatten()[0])))
+        target["samples"].tensors[0].add_(10)
+        return (target,)
+    monkeypatch.setattr(node, "refine", fake_refine)
+    monkeypatch.setattr(node.MiniMaxH3LatentUpscaleWithModel, "execute", upscale)
+    original, result, count = node.VTSMiniMaxH3ICRefine().execute(
+        **data, refine_passes=2, refine_reference="Last generated latent images", refine_steps=2,
+        upscale_refine_passes=1, upscale_refine_reference="Last generated latent images", upscale_refine_steps=4,
+        upscale_model=object(), upscale_width=64, upscale_height=32)
+    assert events == [("sample", 2., 2., 3, 1.), ("decode", 3.), ("sample", 3., 3., 3, 3.),
+                      ("upscale", 4.), ("decode", 4.), ("sample", 4., 14., 5, 4.)]
+    assert stage_calls == [2, 1]
+    assert count == 5 and torch.all(original["samples"].tensors[0] == 2)
+    assert torch.all(result["samples"].tensors[0] == 15)
+    assert torch.equal(original["samples"].tensors[1], result["samples"].tensors[1])
+
+
+def test_zero_passes_skip_preflight_and_upscale(monkeypatch):
+    data = inputs()
+    def unexpected(*args, **kwargs):
+        raise AssertionError("disabled stage ran")
+    monkeypatch.setattr(node, "prepare_ic_options", unexpected)
+    monkeypatch.setattr(node, "refine", unexpected)
+    monkeypatch.setattr(node.MiniMaxH3LatentUpscaleWithModel, "execute", unexpected)
+    original, refined, count = node.VTSMiniMaxH3ICRefine().execute(**data, refine_passes=0, upscale_refine_passes=0)
+    assert count == 5
+    assert torch.equal(original["samples"].tensors[0], refined["samples"].tensors[0])
+    assert torch.equal(original["samples"].tensors[1], refined["samples"].tensors[1])
+
+
+def test_last_used_reference_carries_across_stages_and_custom_sigmas(monkeypatch):
+    data = inputs()
+    class DecodeVAE(VideoVAE):
+        def decode_tiled(self, latent, **kwargs):
+            return torch.full((5, 32, 32, 3), float(latent.flatten()[0]))
+    data["video_vae"] = DecodeVAE()
+    seen = []
+    monkeypatch.setattr(node, "prepare_ic_options", lambda *a: (None, "", "", "", ""))
+    def fake_refine(*a, **kw):
+        reference, frames = a[1], kw["reference_frames"]
+        target = a[2]["samples"].tensors[0]
+        for index in range(kw["iterations"]):
+            seen.append((float(reference["samples"].tensors[0].flatten()[0]),
+                         float(frames.flatten()[0]), a[11].clone(), kw["iterations"]))
+            target.add_(1)
+            if kw["feedback"] is not None and index + 1 < kw["iterations"]:
+                reference, frames = kw["feedback"](target)
+                target = target.clone()
+        return {"samples": NestedTensor((target, a[1]["samples"].tensors[1]))}
+    monkeypatch.setattr(node, "refine", fake_refine)
+    monkeypatch.setattr(node.MiniMaxH3LatentUpscaleWithModel, "execute", lambda model, target, width, height: (target,))
+    custom = torch.tensor([0.7, 0.2, 0.0])
+    node.VTSMiniMaxH3ICRefine().execute(**data, refine_passes=2,
+        refine_reference="Last generated latent images", upscale_refine_passes=2,
+        upscale_refine_reference="Last used images", upscale_refine_sigmas=custom,
+        upscale_model=object(), upscale_width=64, upscale_height=32)
+    assert [item[:2] for item in seen] == [(2., 1.), (3., 3.), (3., 3.), (3., 3.)]
+    assert seen[-1][3] == 2 and torch.equal(seen[-1][2], custom)

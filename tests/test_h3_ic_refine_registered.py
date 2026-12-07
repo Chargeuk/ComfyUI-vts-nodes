@@ -33,42 +33,22 @@ class AudioVAE:
 
 
 class RegisteredICRefineTests(unittest.TestCase):
-    def test_adjustable_schedule_registered_wiring_and_legacy_defaults(self):
+    def test_two_stage_schema_is_registered_after_storage_widgets(self):
         class RegisteredNode(node.NODE_CLASS_MAPPINGS["VTSMiniMaxH3ICRefine"]):
             pass
         disk_audio_node(RegisteredNode, prefix="VTSMiniMaxH3ICRefine")
-        optional = RegisteredNode.INPUT_TYPES()["optional"]
-        self.assertEqual(list(optional)[-2:], ["refinement_steps", "refinement_start"])
-        self.assertLess(list(optional).index("audio_device"), list(optional).index("refinement_steps"))
-        self.assertLess(list(optional).index("refined_latent_compression_level"), list(optional).index("refinement_steps"))
-        schedule, config = optional["refinement_sigma_schedule"]
-        self.assertEqual(schedule, node._SCHEDULE + [node._ADJUSTABLE_SCHEDULE])
-        self.assertEqual(config["default"], node._ADJUSTABLE_SCHEDULE)
-        self.assertEqual(optional["refinement_steps"][1]["default"], 3)
-        self.assertNotIn("max", optional["refinement_steps"][1])
-        self.assertEqual(optional["refinement_start"][1]["default"], 1.0)
-        captured = []
-        def refine(*args, **kwargs):
-            captured.append(args[11])
-            return args[2]
-        common = dict(model=object(), clip=object(), video_vae=VideoVAE(), audio_vae=AudioVAE(),
-                      images=torch.ones(5, 32, 32, 3),
-                      audio={"waveform": torch.ones(1, 2, 100), "sample_rate": 32000},
-                      audio_mode="Input Audio")
-        preset = torch.tensor([0.75, 0.0])
-        with (mock.patch.object(node, "prepare_ic_options", return_value=(preset, "", "", "", "")) as prepare,
-              mock.patch.object(node, "refine", side_effect=refine)):
-            RegisteredNode().execute(**common, refinement_sigma_schedule=node._ADJUSTABLE_SCHEDULE,
-                                     refinement_steps=4, refinement_start=0.0)
-            self.assertTrue(torch.equal(captured[-1], node.adjustable_sigmas(4, 0)))
-            RegisteredNode().execute(**common)
-            self.assertIs(captured[-1], preset)
-            self.assertEqual(prepare.call_args.args[0], node._SCHEDULE[0])
-            custom = torch.tensor([0.8, 0.4, 0])
-            RegisteredNode().execute(**common, refinement_sigma_schedule=node._SCHEDULE[2],
-                                     refine_sigmas=custom, refinement_steps=0, refinement_start=-1)
-            self.assertIs(prepare.call_args.args[1], custom)
-            self.assertIs(captured[-1], preset)
+        schema = RegisteredNode.INPUT_TYPES()
+        optional = schema["optional"]
+        self.assertNotIn("mode", schema["required"])
+        self.assertNotIn("ic_iterations", optional)
+        self.assertEqual(list(optional)[-8:], list(node.VTSMiniMaxH3ICRefine._STAGE_WIDGETS))
+        self.assertEqual(optional["refine_passes"][1]["default"], 1)
+        self.assertEqual(optional["upscale_refine_passes"][1]["default"], 0)
+        for prefix in ("refine", "upscale_refine"):
+            self.assertEqual(optional[prefix + "_steps"][1]["default"], 3)
+            self.assertNotIn("max", optional[prefix + "_steps"][1])
+            self.assertEqual(optional[prefix + "_start"][1]["default"], 1.0)
+            self.assertEqual(optional[prefix + "_reference"][0], node._REFERENCE_CHOICES)
 
     def test_registered_audio_wrapper_all_output_combinations(self):
         # This is the same registration call made for every class by __init__.py.
@@ -97,7 +77,7 @@ class RegisteredICRefineTests(unittest.TestCase):
                     with self.subTest(original=first, refined=second):
                         original, refined, frame_count = cls().execute(
                             model=object(), clip=object(), video_vae=VideoVAE(), audio_vae=AudioVAE(),
-                            images=torch.ones(5, 32, 32, 3), audio=audio, mode="Refine",
+                            images=torch.ones(5, 32, 32, 3), audio=audio,
                             audio_mode="Input Audio", latent_return_type=first, latent_output_dir=directory,
                             latent_prefix="original_case", refined_latent_return_type=second,
                             refined_latent_output_dir=directory, refined_latent_prefix="refined_case",
@@ -152,7 +132,7 @@ class RegisteredICRefineTests(unittest.TestCase):
         ):
             original, refined, frame_count = RegisteredNode().execute(
                 model=object(), clip=object(), video_vae=VideoVAE(), audio_vae=audio_vae,
-                images=torch.ones(5, 32, 32, 3), audio=audio, mode="Refine",
+                images=torch.ones(5, 32, 32, 3), audio=audio,
                 audio_mode="Input Audio", latent_return_type="Tensor",
                 refined_latent_return_type="Tensor")
             self.assertEqual(frame_count, 5)
@@ -167,7 +147,7 @@ class RegisteredICRefineTests(unittest.TestCase):
                 with self.subTest(invalid=message), self.assertRaisesRegex(ValueError, message):
                     RegisteredNode().execute(
                         model=object(), clip=object(), video_vae=VideoVAE(), audio_vae=audio_vae,
-                        images=torch.ones(5, 32, 32, 3), audio=invalid, mode="Refine",
+                        images=torch.ones(5, 32, 32, 3), audio=invalid,
                         audio_mode="Input Audio")
 
 
@@ -204,7 +184,8 @@ class RegisteredICRefineTests(unittest.TestCase):
                         original, refined, frame_count = RegisteredNode().execute(
                             model=object(), clip=object(), video_vae=video_vae, audio_vae=audio_vae,
                             images=frames, audio={"waveform": wave, "sample_rate": 32000},
-                            mode=mode, audio_mode="Input Audio", upscale_model=object(),
+                            refine_passes=int(mode == "Refine"), upscale_refine_passes=int(mode != "Refine"),
+                            audio_mode="Input Audio", upscale_model=object(),
                             latent_return_type="DiskLatent", latent_output_dir=directory,
                             refined_latent_return_type="Tensor")
                         self.assertEqual(frame_count, count)
@@ -243,7 +224,7 @@ class RegisteredICRefineTests(unittest.TestCase):
             _, _, count = RegisteredNode().execute(
                 model=object(), clip=object(), video_vae=vae, audio_vae=AudioVAE(),
                 images=disk, audio={"waveform": torch.ones(1, 2, 100), "sample_rate": 32000},
-                mode="Refine", audio_mode="Input Audio")
+                audio_mode="Input Audio")
         self.assertEqual(count, 6)
         self.assertEqual(reads, [(0, 1), (1, 5)])
         self.assertTrue(torch.equal(vae.frames[:6], frames))

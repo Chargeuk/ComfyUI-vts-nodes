@@ -98,17 +98,82 @@ class IterationTests(unittest.TestCase):
                     self.assertTrue(torch.equal(result["samples"].tensors[1], original_audio))
                     self.assertIs(base.model_sampling, initial_sampling)
 
+    def test_feedback_reuses_adapter_context_and_cleans_up_on_failure(self):
+        for fail in (False, True):
+            with self.subTest(fail=fail):
+                draft = latent()
+                dm = SimpleNamespace(blocks=[], token_refiner=SimpleNamespace(blocks=[]))
+                base = SimpleNamespace(model_sampling=object(), diffusion_model=dm)
+                model = SimpleNamespace(model=base, object_patches={}, object_patches_backup={},
+                                        model_options={"transformer_options": {}})
+                initial_sampling = base.model_sampling
+                contexts, refs, samples = [], [], []
+                projection = SimpleNamespace(set_step=mock.Mock(), curve_states=[])
+                @contextmanager
+                def adapters(*args):
+                    contexts.append("enter")
+                    try:
+                        yield
+                    finally:
+                        contexts.append("exit")
+                def reference(clip, vae, ref, width, height, prompt, reference_frames=None):
+                    video = ref["samples"].tensors[0]
+                    refs.append(video)
+                    return video
+                def sample(model, noise, cfg, sampler, sigmas, positive, negative, nested, **kwargs):
+                    samples.append((float(positive.flatten()[0]), float(nested.tensors[0].flatten()[0])))
+                    nested.tensors[0].add_(1)
+                    return nested
+                def feedback(video):
+                    if fail:
+                        raise ValueError("feedback failed")
+                    ref = {"samples": NestedTensor((video.clone(), draft["samples"].tensors[1]))}
+                    return ref, torch.zeros(5, 32, 32, 3)
+                with (
+                    mock.patch.object(runtime.MiniMaxH3SigmaShift, "execute", return_value=(model,)),
+                    mock.patch.object(runtime, "_reference", side_effect=reference),
+                    mock.patch.object(runtime, "prepare_timestep_data", return_value=SimpleNamespace(cache_hit=True)),
+                    mock.patch.object(runtime, "ICProjectionHooks", return_value=projection),
+                    mock.patch.object(runtime, "_path", side_effect=lambda x: x),
+                    mock.patch.object(runtime, "_load_adapter", return_value=({}, {"lora_alpha": "1", "lora_rank": "1"})) as load,
+                    mock.patch.object(runtime, "_diffusers_pairs", return_value={}),
+                    mock.patch.object(runtime, "diffusers_hooks", return_value=[]),
+                    mock.patch.object(runtime, "patcher_adapters", adapters),
+                    mock.patch.object(runtime.comfy.sample, "prepare_noise", side_effect=lambda x, *a: NestedTensor(tuple(torch.zeros_like(t) for t in x.tensors))),
+                    mock.patch.object(runtime.comfy.sample, "sample_custom", side_effect=sample),
+                    mock.patch.object(runtime.comfy.samplers, "sampler_object", return_value=object()),
+                    mock.patch.object(runtime.latent_preview, "prepare_callback", return_value=lambda *a: None),
+                ):
+                    def run():
+                        return runtime.refine(model, draft, latent(), object(), object(), "", "hf", "", 0, 0,
+                            split_node._ACCEL[0], torch.tensor([0.7, 0]), 42, "", "", "", "cache", "",
+                            audio_mode=runtime.AUDIO_MODES[1], iterations=3,
+                            reference_frames=torch.zeros(5, 32, 32, 3), feedback=feedback)
+                    if fail:
+                        with self.assertRaisesRegex(ValueError, "feedback failed"):
+                            run()
+                    else:
+                        result = run()
+                        self.assertEqual(samples, [(1., 1.), (2., 2.), (3., 3.)])
+                        self.assertEqual([float(x.flatten()[0]) for x in refs], [1., 2., 3.])
+                        self.assertTrue(torch.all(result["samples"].tensors[0] == 4))
+                        self.assertEqual(projection.set_step.call_args_list, [mock.call(0)] * 3)
+                    self.assertEqual(load.call_count, 1)
+                    self.assertEqual(contexts, ["enter", "exit"])
+                    self.assertEqual(projection.curve_states, [])
+                    self.assertIs(base.model_sampling, initial_sampling)
+
     def test_node_iteration_inputs_are_last_after_registration(self):
         class RegisteredSource(source_node.VTSMiniMaxH3ICRefine):
             pass
         disk_audio_node(RegisteredSource, prefix="test")
-        for cls in (RegisteredSource, split_node.VTSMiniMaxH3SplitSamplerIC):
-            optional = cls.INPUT_TYPES()["optional"]
-            expected_tail = (["ic_iterations", "refinement_steps", "refinement_start"]
-                             if cls is RegisteredSource else ["ic_iterations"])
-            self.assertEqual(list(optional)[-len(expected_tail):], expected_tail)
-            self.assertEqual(optional["ic_iterations"][1]["default"], 1)
-            self.assertEqual(optional["ic_iterations"][1]["min"], 1)
+        source = RegisteredSource.INPUT_TYPES()["optional"]
+        self.assertEqual(list(source)[-8:], list(source_node.VTSMiniMaxH3ICRefine._STAGE_WIDGETS))
+        self.assertNotIn("ic_iterations", source)
+        optional = split_node.VTSMiniMaxH3SplitSamplerIC.INPUT_TYPES()["optional"]
+        self.assertEqual(list(optional)[-1], "ic_iterations")
+        self.assertEqual(optional["ic_iterations"][1]["default"], 1)
+        self.assertEqual(optional["ic_iterations"][1]["min"], 1)
 
     def test_source_node_passes_fixed_padded_reference(self):
         class VideoVAE:
@@ -134,7 +199,7 @@ class IterationTests(unittest.TestCase):
                 _, _, count = source_node.VTSMiniMaxH3ICRefine().execute(
                     model=object(), clip=object(), video_vae=VideoVAE(), audio_vae=AudioVAE(),
                     images=frames, audio={"waveform": torch.ones(1, 2, 100), "sample_rate": 32000},
-                    mode="Refine", audio_mode="Input Audio", ic_iterations=iterations)
+                    audio_mode="Input Audio", refine_passes=iterations)
                 self.assertEqual(count, 3)
             self.assertEqual([call["iterations"] for call in captured], [1, 3])
             for call in captured:

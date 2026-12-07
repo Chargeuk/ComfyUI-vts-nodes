@@ -25,9 +25,9 @@ from vts_disk_latent import materialize_latents
 from VTS_H3SplitSampler import _av_samples
 from VTS_H3SplitSamplerIC import VTSMiniMaxH3SplitSamplerIC, _ACCEL, _SCHEDULE, prepare_ic_options
 from vts_h3_ic import AUDIO_MODES, refine
-from vts_h3_ic_time import adjustable_sigmas
+from vts_h3_ic_time import adjustable_sigmas, select_sigmas
 
-_ADJUSTABLE_SCHEDULE = "Built-in IC — adjustable"
+_REFERENCE_CHOICES = ["Input images", "Last used images", "Last generated latent images"]
 
 
 def _load_images(images):
@@ -57,31 +57,35 @@ def _load_images(images):
 @disk_latent_node(outputs=(0,), prefix="IC_Refine_VTS_Original",
                   separate_output=(1, 0, "IC_Refine_VTS_Refined"))
 class VTSMiniMaxH3ICRefine:
-    VTS_LATENT_WIDGETS_LAST = ("ic_iterations", "refinement_steps", "refinement_start")
-    VTS_AUDIO_WIDGETS_LAST = ("ic_iterations", "refinement_steps", "refinement_start")
+    _STAGE_WIDGETS = ("refine_passes", "refine_steps", "refine_start", "refine_reference",
+                      "upscale_refine_passes", "upscale_refine_steps", "upscale_refine_start", "upscale_refine_reference")
+    VTS_LATENT_WIDGETS_LAST = _STAGE_WIDGETS
+    VTS_AUDIO_WIDGETS_LAST = _STAGE_WIDGETS
 
     @classmethod
     def INPUT_TYPES(cls):
         existing = VTSMiniMaxH3SplitSamplerIC.INPUT_TYPES()["optional"]
         names = ("upscale_model", "upscale_width", "upscale_height", "ic_lora", "hyperflow_lora",
                  "lms_lora", "strength_ic", "strength_lms", "additional_ic_acceleration",
-                 "refinement_sigma_schedule", "refine_sigmas", "refine_prompt", "silence_path",
+                 "refine_sigmas", "refine_prompt", "silence_path",
                  "timestep_source", "timestep_cache", "canonical_basis_path")
         optional = {name: existing[name] for name in names}
-        optional["refinement_sigma_schedule"] = (_SCHEDULE + [_ADJUSTABLE_SCHEDULE], {
-            "default": _ADJUSTABLE_SCHEDULE,
-            "tooltip": "Adjustable uses refinement_steps and refinement_start; the 3-step and 4-step presets use their fixed published schedules. Custom uses the connected SIGMAS input."})
+        optional["refine_sigmas"] = ("SIGMAS", {"tooltip": "Optional custom SIGMAS override for the original-size stage; otherwise its steps and start controls are used."})
         optional["refine_seed"] = ("INT", {"default": 0, "min": 0, "max": 0xffffffffffffffff,
                                            "control_after_generate": True, "tooltip": "Independent IC sampling seed."})
         optional["latent_device_policy"] = (["Original", "CPU", "Specified"], {"default": "Original",
             "tooltip": "Device for returned Tensor latents; DiskLatent keeps its standard storage behavior."})
         optional["latent_device"] = ("STRING", {"default": "cpu", "tooltip": "Target device when device policy is Specified."})
-        optional["ic_iterations"] = ("INT", {"default": 1, "min": 1,
-            "tooltip": "Repeat IC refinement using the fixed input video reference and the same seed on every pass."})
-        optional["refinement_steps"] = ("INT", {"default": 3, "min": 1, "step": 1,
-            "tooltip": "Used only by the adjustable built-in schedule. Each step performs one model evaluation; 3 steps with start 1.00 matches the 3-step preset."})
-        optional["refinement_start"] = ("FLOAT", {"default": 1.0, "min": 0.0, "max": 1.0, "step": 0.01, "display": "slider",
-            "tooltip": "Used only by the adjustable built-in schedule. Start along the first interval of the five-point raw IC tail, independently of step count; 4 steps at 0.00 matches the 4-step preset."})
+        optional["upscale_refine_sigmas"] = ("SIGMAS", {"tooltip": "Optional custom SIGMAS override for the upscaled stage; otherwise its steps and start controls are used."})
+        for prefix, default_passes, label in (("refine", 1, "Original-size"), ("upscale_refine", 0, "Upscaled")):
+            optional[prefix + "_passes"] = ("INT", {"default": default_passes, "min": 0, "step": 1,
+                "tooltip": f"{label} refinement passes; 0 disables this stage."})
+            optional[prefix + "_steps"] = ("INT", {"default": 3, "min": 1, "step": 1,
+                "tooltip": f"Model evaluations per {label.lower()} pass, unless custom SIGMAS are connected."})
+            optional[prefix + "_start"] = ("FLOAT", {"default": 1.0, "min": 0.0, "max": 1.0, "step": 0.01, "display": "slider",
+                "tooltip": f"Starting position on the raw IC tail for the {label.lower()} schedule; ignored when custom SIGMAS are connected."})
+            optional[prefix + "_reference"] = (_REFERENCE_CHOICES, {"default": _REFERENCE_CHOICES[0],
+                "tooltip": f"Reference used by every {label.lower()} pass. History carries across stages; before the first pass all choices use input images."})
         return {"required": {
             "model": ("MODEL", {"tooltip": "MiniMax H3 model for the IC refinement pass."}),
             "clip": ("CLIP", {"tooltip": "H3 Qwen vision/text encoder for reference conditioning."}),
@@ -89,7 +93,6 @@ class VTSMiniMaxH3ICRefine:
             "audio_vae": ("VAE", {"tooltip": "H3 audio VAE used to encode the supplied soundtrack."}),
             "images": ("IMAGE", {"tooltip": "Ordered video frames at 24 fps. The final frame is repeated as needed to reach the native H3 frame count; original_frame_count allows trimming after decoding. DiskImage is supported."}),
             "audio": ("AUDIO", {"tooltip": "Soundtrack to encode and retain in both outputs. DiskAudio is supported."}),
-            "mode": (["Refine", "Upscale & Refine"], {"default": "Refine", "tooltip": "Refine at input resolution, or first apply the learned H3 latent upscaler."}),
             "audio_mode": (["Silence", "Input Audio"], {"default": "Silence", "tooltip": "Sampling context only; both outputs retain the supplied encoded audio."}),
         }, "optional": optional}
 
@@ -102,33 +105,39 @@ class VTSMiniMaxH3ICRefine:
     CATEGORY = "VTS/sampling"
     DESCRIPTION = "Encode an existing H3 video and soundtrack, then run IC refinement."
 
-    def execute(self, model, clip, video_vae, audio_vae, images, audio, mode="Refine", audio_mode="Silence",
+    def execute(self, model, clip, video_vae, audio_vae, images, audio, audio_mode="Silence",
                 upscale_model=None, upscale_width=2560, upscale_height=1440, ic_lora="None",
                 hyperflow_lora="None", lms_lora="None", strength_ic=1.0, strength_lms=1.0,
-                additional_ic_acceleration=_ACCEL[0], refinement_sigma_schedule=_SCHEDULE[0], refine_sigmas=None,
+                additional_ic_acceleration=_ACCEL[0], refine_sigmas=None, upscale_refine_sigmas=None,
                 refine_seed=0, refine_prompt="", silence_path="", timestep_source="", timestep_cache="",
-                canonical_basis_path="", latent_device_policy="Original", latent_device="cpu", ic_iterations=1,
-                refinement_steps=3, refinement_start=1.0):
-        if not isinstance(ic_iterations, int) or isinstance(ic_iterations, bool) or ic_iterations < 1:
-            raise ValueError("IC iterations must be a positive integer")
-        if mode not in ("Refine", "Upscale & Refine"):
-            raise ValueError(f"Unknown IC refine mode {mode!r}")
+                canonical_basis_path="", latent_device_policy="Original", latent_device="cpu",
+                refine_passes=1, refine_steps=3, refine_start=1.0, refine_reference="Input images",
+                upscale_refine_passes=0, upscale_refine_steps=3, upscale_refine_start=1.0,
+                upscale_refine_reference="Input images"):
+        for name, passes in (("refine_passes", refine_passes), ("upscale_refine_passes", upscale_refine_passes)):
+            if isinstance(passes, bool) or not isinstance(passes, int) or passes < 0:
+                raise ValueError(f"{name} must be a non-negative integer")
         if audio_mode not in ("Silence", "Input Audio"):
             raise ValueError(f"Unknown IC audio mode {audio_mode!r}")
         helper_audio_mode = AUDIO_MODES[0 if audio_mode == "Silence" else 1]
-        if mode == "Upscale & Refine":
+        stages = []
+        for passes, steps, start, reference, custom in (
+                (refine_passes, refine_steps, refine_start, refine_reference, refine_sigmas),
+                (upscale_refine_passes, upscale_refine_steps, upscale_refine_start, upscale_refine_reference, upscale_refine_sigmas)):
+            if reference not in _REFERENCE_CHOICES:
+                raise ValueError(f"Unknown IC reference selection {reference!r}")
+            sigmas = (select_sigmas("custom", custom) if custom is not None else adjustable_sigmas(steps, start)) if passes else None
+            stages.append((passes, reference, sigmas))
+        if upscale_refine_passes:
             if upscale_model is None:
-                raise ValueError("Upscale & Refine requires a latent upscale model")
+                raise ValueError("Upscaled refinement requires a latent upscale model")
             if upscale_width <= 0 or upscale_height <= 0 or upscale_width % 32 or upscale_height % 32:
                 raise ValueError("IC upscale width and height must be positive multiples of 32 pixels")
-        adjustable = refinement_sigma_schedule == _ADJUSTABLE_SCHEDULE
-        requested_sigmas = adjustable_sigmas(refinement_steps, refinement_start) if adjustable else None
-        ic_sigmas, silence_path, timestep_source, timestep_cache, canonical_basis_path = prepare_ic_options(
-            _SCHEDULE[0] if adjustable else refinement_sigma_schedule, refine_sigmas, helper_audio_mode, silence_path, additional_ic_acceleration,
-            timestep_source, timestep_cache, strength_lms, canonical_basis_path, ic_lora, hyperflow_lora,
-            lms_lora, strength_ic)
-        if adjustable:
-            ic_sigmas = requested_sigmas
+        if refine_passes or upscale_refine_passes:
+            _, silence_path, timestep_source, timestep_cache, canonical_basis_path = prepare_ic_options(
+                _SCHEDULE[0], None, helper_audio_mode, silence_path, additional_ic_acceleration,
+                timestep_source, timestep_cache, strength_lms, canonical_basis_path, ic_lora, hyperflow_lora,
+                lms_lora, strength_ic)
         disk_count = images.number_of_images if isinstance(images, DiskImage) else None
         images = _load_images(images)
         audio = materialize_audio(audio)
@@ -161,15 +170,52 @@ class VTSMiniMaxH3ICRefine:
         if not isinstance(sound, torch.Tensor) or sound.ndim != 4 or tuple(sound.shape[:3]) != (1, 32, 2) or sound.shape[-1] == 0:
             raise ValueError(f"Audio VAE returned incompatible H3 latent shape {getattr(sound, 'shape', None)}")
         original = {"samples": comfy.nested_tensor.NestedTensor((video, sound))}
-        # The IC sampler may mutate target tensors, so neither path can share the original.
-        target = {"samples": comfy.nested_tensor.NestedTensor((video.clone(), sound.clone()))}
-        if mode == "Upscale & Refine":
-            target = MiniMaxH3LatentUpscaleWithModel.execute(upscale_model, target, upscale_width, upscale_height)[0]
-        _av_samples(target)
-        result = refine(model, original, target, clip, video_vae, ic_lora, hyperflow_lora, lms_lora,
-                        strength_ic, strength_lms, additional_ic_acceleration, ic_sigmas, refine_seed,
-                        refine_prompt, silence_path, timestep_source, timestep_cache, canonical_basis_path,
-                        audio_vae, helper_audio_mode, iterations=ic_iterations, reference_frames=images)
+        # Keep input and reference latents private from in-place sampler/upscaler mutations.
+        def private_latent(latent):
+            v, a = latent["samples"].tensors
+            return {**latent, "samples": comfy.nested_tensor.NestedTensor((v.clone(), a.clone()))}
+
+        current = private_latent(original)
+        last_used = (original, images)
+        last_generated = None
+        for stage_index, (passes, reference, sigmas) in enumerate(stages):
+            if not passes:
+                continue
+            if stage_index == 1:
+                current = MiniMaxH3LatentUpscaleWithModel.execute(
+                    upscale_model, private_latent(current), upscale_width, upscale_height)[0]
+                _av_samples(current)
+            if reference == "Input images":
+                ref_latent, ref_frames = original, images
+            elif reference == "Last used images":
+                ref_latent, ref_frames = last_used
+            elif last_generated is None:
+                ref_latent, ref_frames = original, images
+            else:
+                ref_latent = last_generated
+                ref_frames = video_vae.decode_tiled(ref_latent["samples"].tensors[0], tile_x=64, tile_y=64, overlap=16)
+                if ref_frames.ndim == 5 and ref_frames.shape[0] == 1:
+                    ref_frames = ref_frames[0]
+            last_used = (ref_latent, ref_frames)
+
+            def feedback_reference(generated_video):
+                nonlocal last_used
+                # Retain a matched latent/decoded-frame pair independent of the next sample.
+                ref = {"samples": comfy.nested_tensor.NestedTensor((generated_video.clone(), sound))}
+                frames = video_vae.decode_tiled(ref["samples"].tensors[0], tile_x=64, tile_y=64, overlap=16)
+                if frames.ndim == 5 and frames.shape[0] == 1:
+                    frames = frames[0]
+                last_used = (ref, frames)
+                return last_used
+
+            feedback = feedback_reference if reference == "Last generated latent images" else None
+            current = refine(model, ref_latent, private_latent(current), clip, video_vae,
+                ic_lora, hyperflow_lora, lms_lora, strength_ic, strength_lms, additional_ic_acceleration,
+                sigmas, refine_seed, refine_prompt, silence_path, timestep_source, timestep_cache,
+                canonical_basis_path, audio_vae, helper_audio_mode, iterations=passes,
+                reference_frames=ref_frames, feedback=feedback)
+            last_generated = current
+        result = current
         return (materialize_latents(original, latent_device_policy, latent_device),
                 materialize_latents(result, latent_device_policy, latent_device), count)
 
