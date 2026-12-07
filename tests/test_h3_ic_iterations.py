@@ -43,7 +43,7 @@ class IterationTests(unittest.TestCase):
                     projection = SimpleNamespace(set_step=mock.Mock(), curve_states=[])
                     prepare_reference = mock.Mock(return_value=([[torch.ones(1), {}]],))
                     conditioning = mock.Mock(side_effect=lambda cond, values: cond)
-                    calls, contexts = [], []
+                    calls, contexts, noise_seeds = [], [], []
                     @contextmanager
                     def adapters(*a):
                         contexts.append("enter")
@@ -67,7 +67,7 @@ class IterationTests(unittest.TestCase):
                         mock.patch.object(runtime, "diffusers_hooks", return_value=[]),
                         mock.patch.object(runtime, "patcher_adapters", adapters),
                         mock.patch.object(runtime.comfy.sample, "prepare_noise",
-                                          side_effect=lambda samples, *a: NestedTensor(tuple(torch.zeros_like(x) for x in samples.tensors))),
+                                          side_effect=lambda samples, seed, *a: (noise_seeds.append(seed) or NestedTensor(tuple(torch.zeros_like(x) for x in samples.tensors)))),
                         mock.patch.object(runtime.comfy.sample, "sample_custom", side_effect=sample),
                         mock.patch.object(runtime.comfy.samplers, "sampler_object", return_value=object()),
                         mock.patch.object(runtime.latent_preview, "prepare_callback", return_value=lambda *a: None),
@@ -87,6 +87,7 @@ class IterationTests(unittest.TestCase):
                     self.assertEqual(projection.set_step.call_args_list,
                                      [call for _ in range(iterations) for call in (mock.call(0), mock.call(1))])
                     self.assertEqual(len(calls), iterations)
+                    self.assertEqual(noise_seeds, [42] * iterations)
                     for index, (video, audio, seed, cond) in enumerate(calls):
                         self.assertTrue(torch.equal(video, original_video + index))
                         self.assertTrue(torch.equal(audio, original_audio))
@@ -107,7 +108,7 @@ class IterationTests(unittest.TestCase):
                 model = SimpleNamespace(model=base, object_patches={}, object_patches_backup={},
                                         model_options={"transformer_options": {}})
                 initial_sampling = base.model_sampling
-                contexts, refs, samples = [], [], []
+                contexts, refs, samples, noise_seeds = [], [], [], []
                 projection = SimpleNamespace(set_step=mock.Mock(), curve_states=[])
                 @contextmanager
                 def adapters(*args):
@@ -121,7 +122,7 @@ class IterationTests(unittest.TestCase):
                     refs.append(video)
                     return video
                 def sample(model, noise, cfg, sampler, sigmas, positive, negative, nested, **kwargs):
-                    samples.append((float(positive.flatten()[0]), float(nested.tensors[0].flatten()[0])))
+                    samples.append((float(positive.flatten()[0]), float(nested.tensors[0].flatten()[0]), kwargs["seed"]))
                     nested.tensors[0].add_(1)
                     return nested
                 def feedback(video):
@@ -139,22 +140,25 @@ class IterationTests(unittest.TestCase):
                     mock.patch.object(runtime, "_diffusers_pairs", return_value={}),
                     mock.patch.object(runtime, "diffusers_hooks", return_value=[]),
                     mock.patch.object(runtime, "patcher_adapters", adapters),
-                    mock.patch.object(runtime.comfy.sample, "prepare_noise", side_effect=lambda x, *a: NestedTensor(tuple(torch.zeros_like(t) for t in x.tensors))),
+                    mock.patch.object(runtime.comfy.sample, "prepare_noise", side_effect=lambda x, seed, *a: (noise_seeds.append(seed) or NestedTensor(tuple(torch.zeros_like(t) for t in x.tensors)))),
                     mock.patch.object(runtime.comfy.sample, "sample_custom", side_effect=sample),
                     mock.patch.object(runtime.comfy.samplers, "sampler_object", return_value=object()),
                     mock.patch.object(runtime.latent_preview, "prepare_callback", return_value=lambda *a: None),
                 ):
                     def run():
+                        seed_values = iter((42, 101, 303))
                         return runtime.refine(model, draft, latent(), object(), object(), "", "hf", "", 0, 0,
                             split_node._ACCEL[0], torch.tensor([0.7, 0]), 42, "", "", "", "cache", "",
                             audio_mode=runtime.AUDIO_MODES[1], iterations=3,
-                            reference_frames=torch.zeros(5, 32, 32, 3), feedback=feedback)
+                            reference_frames=torch.zeros(5, 32, 32, 3), feedback=feedback,
+                            seed_for_pass=lambda: next(seed_values))
                     if fail:
                         with self.assertRaisesRegex(ValueError, "feedback failed"):
                             run()
                     else:
                         result = run()
-                        self.assertEqual(samples, [(1., 1.), (2., 2.), (3., 3.)])
+                        self.assertEqual(samples, [(1., 1., 42), (2., 2., 101), (3., 3., 303)])
+                        self.assertEqual(noise_seeds, [42, 101, 303])
                         self.assertEqual([float(x.flatten()[0]) for x in refs], [1., 2., 3.])
                         self.assertTrue(torch.all(result["samples"].tensors[0] == 4))
                         self.assertEqual(projection.set_step.call_args_list, [mock.call(0)] * 3)
@@ -168,7 +172,7 @@ class IterationTests(unittest.TestCase):
             pass
         disk_audio_node(RegisteredSource, prefix="test")
         source = RegisteredSource.INPUT_TYPES()["optional"]
-        self.assertEqual(list(source)[-8:], list(source_node.VTSMiniMaxH3ICRefine._STAGE_WIDGETS))
+        self.assertEqual(list(source)[-9:], list(source_node.VTSMiniMaxH3ICRefine._STAGE_WIDGETS) + ["randomize_pass_seeds"])
         self.assertNotIn("ic_iterations", source)
         optional = split_node.VTSMiniMaxH3SplitSamplerIC.INPUT_TYPES()["optional"]
         self.assertEqual(list(optional)[-1], "ic_iterations")

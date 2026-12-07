@@ -285,7 +285,7 @@ def _reference(clip, vae, draft, width, height, prompt, reference_frames=None):
 def refine(model, draft, upscaled, clip, vae, ic_lora, hyperflow_lora, lms_lora,
            strength_ic, strength_lms, acceleration, sigmas, seed, prompt,
            silence_path, timestep_source, timestep_cache, canonical_basis_path, audio_vae=None,
-           audio_mode=AUDIO_MODES[0], *, iterations=1, reference_frames=None, feedback=None):
+           audio_mode=AUDIO_MODES[0], *, iterations=1, reference_frames=None, feedback=None, seed_for_pass=None):
     _validate_audio_mode(audio_mode)
     if not isinstance(iterations, int) or isinstance(iterations, bool) or iterations < 1:
         raise ValueError("IC iterations must be a positive integer")
@@ -384,14 +384,15 @@ def refine(model, draft, upscaled, clip, vae, ic_lora, hyperflow_lora, lms_lora,
                 # Samplers may mutate both streams; start each pass with private audio.
                 sampling_audio = audio_context.clone()
                 samples = comfy.nested_tensor.NestedTensor((current_video, sampling_audio))
-                noise = comfy.sample.prepare_noise(samples, seed, upscaled.get("batch_index"))
+                pass_seed = seed_for_pass() if seed_for_pass is not None else seed
+                noise = comfy.sample.prepare_noise(samples, pass_seed, upscaled.get("batch_index"))
                 noise = comfy.nested_tensor.NestedTensor((noise.tensors[0], torch.zeros_like(noise.tensors[1])))
                 mask = comfy.nested_tensor.NestedTensor((torch.ones_like(current_video[:, :1]),
                                                          torch.zeros_like(sampling_audio[:, :1])))
                 result = comfy.sample.sample_custom(
                     refined_model, noise, 1.0, comfy.samplers.sampler_object("euler"), sigmas,
                     conditioning, conditioning, samples, noise_mask=mask, callback=callback,
-                    disable_pbar=not comfy.utils.PROGRESS_BAR_ENABLED, seed=seed)
+                    disable_pbar=not comfy.utils.PROGRESS_BAR_ENABLED, seed=pass_seed)
                 if not isinstance(result, comfy.nested_tensor.NestedTensor) or len(result.tensors) != 2:
                     raise ValueError("IC sampler returned an invalid H3 audio/video latent")
                 if result.tensors[0].shape != target_video.shape or not torch.isfinite(result.tensors[0]).all():

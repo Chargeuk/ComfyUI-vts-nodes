@@ -41,7 +41,8 @@ class RegisteredICRefineTests(unittest.TestCase):
         optional = schema["optional"]
         self.assertNotIn("mode", schema["required"])
         self.assertNotIn("ic_iterations", optional)
-        self.assertEqual(list(optional)[-8:], list(node.VTSMiniMaxH3ICRefine._STAGE_WIDGETS))
+        self.assertEqual(list(optional)[-9:], list(node.VTSMiniMaxH3ICRefine._STAGE_WIDGETS) + ["randomize_pass_seeds"])
+        self.assertFalse(optional["randomize_pass_seeds"][1]["default"])
         self.assertEqual(optional["refine_passes"][1]["default"], 1)
         self.assertEqual(optional["upscale_refine_passes"][1]["default"], 0)
         for prefix in ("refine", "upscale_refine"):

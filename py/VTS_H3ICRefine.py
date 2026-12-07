@@ -3,6 +3,7 @@
 from collections.abc import Mapping
 import logging
 import os
+import random
 import sys
 
 import torch
@@ -59,8 +60,8 @@ def _load_images(images):
 class VTSMiniMaxH3ICRefine:
     _STAGE_WIDGETS = ("refine_passes", "refine_steps", "refine_start", "refine_reference",
                       "upscale_refine_passes", "upscale_refine_steps", "upscale_refine_start", "upscale_refine_reference")
-    VTS_LATENT_WIDGETS_LAST = _STAGE_WIDGETS
-    VTS_AUDIO_WIDGETS_LAST = _STAGE_WIDGETS
+    VTS_LATENT_WIDGETS_LAST = _STAGE_WIDGETS + ("randomize_pass_seeds",)
+    VTS_AUDIO_WIDGETS_LAST = _STAGE_WIDGETS + ("randomize_pass_seeds",)
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -86,6 +87,8 @@ class VTSMiniMaxH3ICRefine:
                 "tooltip": f"Starting position on the raw IC tail for the {label.lower()} schedule; ignored when custom SIGMAS are connected."})
             optional[prefix + "_reference"] = (_REFERENCE_CHOICES, {"default": _REFERENCE_CHOICES[0],
                 "tooltip": f"Reference used by every {label.lower()} pass. History carries across stages; before the first pass all choices use input images."})
+        optional["randomize_pass_seeds"] = ("BOOLEAN", {"default": False,
+            "tooltip": "Use a reproducible unique seed for each refinement pass, starting with refine_seed."})
         return {"required": {
             "model": ("MODEL", {"tooltip": "MiniMax H3 model for the IC refinement pass."}),
             "clip": ("CLIP", {"tooltip": "H3 Qwen vision/text encoder for reference conditioning."}),
@@ -113,7 +116,7 @@ class VTSMiniMaxH3ICRefine:
                 canonical_basis_path="", latent_device_policy="Original", latent_device="cpu",
                 refine_passes=1, refine_steps=3, refine_start=1.0, refine_reference="Input images",
                 upscale_refine_passes=0, upscale_refine_steps=3, upscale_refine_start=1.0,
-                upscale_refine_reference="Input images"):
+                upscale_refine_reference="Input images", randomize_pass_seeds=False):
         for name, passes in (("refine_passes", refine_passes), ("upscale_refine_passes", upscale_refine_passes)):
             if isinstance(passes, bool) or not isinstance(passes, int) or passes < 0:
                 raise ValueError(f"{name} must be a non-negative integer")
@@ -175,6 +178,18 @@ class VTSMiniMaxH3ICRefine:
             v, a = latent["samples"].tensors
             return {**latent, "samples": comfy.nested_tensor.NestedTensor((v.clone(), a.clone()))}
 
+        def pass_seed_stream():
+            yield refine_seed
+            seen = {refine_seed}
+            rng = random.Random(refine_seed)
+            while True:
+                candidate = rng.getrandbits(64)
+                if candidate not in seen:
+                    seen.add(candidate)
+                    yield candidate
+
+        seeds = pass_seed_stream() if randomize_pass_seeds and (refine_passes or upscale_refine_passes) else None
+        seed_for_pass = (lambda: next(seeds)) if seeds is not None else None
         current = private_latent(original)
         last_used = (original, images)
         last_generated = None
@@ -213,7 +228,7 @@ class VTSMiniMaxH3ICRefine:
                 ic_lora, hyperflow_lora, lms_lora, strength_ic, strength_lms, additional_ic_acceleration,
                 sigmas, refine_seed, refine_prompt, silence_path, timestep_source, timestep_cache,
                 canonical_basis_path, audio_vae, helper_audio_mode, iterations=passes,
-                reference_frames=ref_frames, feedback=feedback)
+                reference_frames=ref_frames, feedback=feedback, seed_for_pass=seed_for_pass)
             last_generated = current
         result = current
         return (materialize_latents(original, latent_device_policy, latent_device),

@@ -197,3 +197,54 @@ def test_last_used_reference_carries_across_stages_and_custom_sigmas(monkeypatch
         upscale_model=object(), upscale_width=64, upscale_height=32)
     assert [item[:2] for item in seen] == [(2., 1.), (3., 3.), (3., 3.), (3., 3.)]
     assert seen[-1][3] == 2 and torch.equal(seen[-1][2], custom)
+
+
+def test_randomize_pass_seeds_are_reproducible_unique_across_stages(monkeypatch):
+    import random
+    data = inputs()
+    collected = []
+    monkeypatch.setattr(node, "prepare_ic_options", lambda *a: (None, "", "", "", ""))
+    monkeypatch.setattr(node.MiniMaxH3LatentUpscaleWithModel, "execute", lambda model, target, width, height: (target,))
+    def fake_refine(*args, **kwargs):
+        provider = kwargs["seed_for_pass"]
+        collected.append([provider() if provider else args[12] for _ in range(kwargs["iterations"])])
+        return args[2]
+    monkeypatch.setattr(node, "refine", fake_refine)
+    def execute(randomize):
+        collected.clear()
+        node.VTSMiniMaxH3ICRefine().execute(**data, refine_passes=2, upscale_refine_passes=3,
+            upscale_model=object(), upscale_width=64, upscale_height=32, randomize_pass_seeds=randomize)
+        return [x for stage in collected for x in stage]
+    fixed = execute(False)
+    first = execute(True)
+    second = execute(True)
+    rng = random.Random(42)
+    expected = [42]
+    while len(expected) < 5:
+        value = rng.getrandbits(64)
+        if value not in expected:
+            expected.append(value)
+    assert fixed == [42] * 5
+    assert first == second == expected and len(set(first)) == 5
+
+
+def test_randomize_seed_collision_is_skipped_and_zero_passes_do_not_create_rng(monkeypatch):
+    data = inputs()
+    events = []
+    class FakeRandom:
+        def __init__(self, seed):
+            events.append(("init", seed))
+            self.values = iter([42, 7, 7, 8])
+        def getrandbits(self, bits):
+            assert bits == 64
+            return next(self.values)
+    monkeypatch.setattr(node.random, "Random", FakeRandom)
+    monkeypatch.setattr(node, "prepare_ic_options", lambda *a: (None, "", "", "", ""))
+    def fake_refine(*args, **kwargs):
+        events.extend(kwargs["seed_for_pass"]() for _ in range(kwargs["iterations"]))
+        return args[2]
+    monkeypatch.setattr(node, "refine", fake_refine)
+    node.VTSMiniMaxH3ICRefine().execute(**data, refine_passes=0, randomize_pass_seeds=True)
+    assert events == []
+    node.VTSMiniMaxH3ICRefine().execute(**data, refine_passes=3, randomize_pass_seeds=True)
+    assert events == [42, ("init", 42), 7, 8]
