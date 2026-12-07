@@ -637,10 +637,16 @@ def test_ic_audio_mode_schema_and_backward_compatible_defaults(ic_model_roots):
     assert config["default"] == "Silence"
     assert list(options).index("audio_mode") == list(options).index("canonical_basis_path") + 1
     sample = node.VTSMiniMaxH3SplitSamplerIC.sample._vts_latent_original
-    assert list(inspect.signature(sample).parameters)[-2:] == ["audio_vae", "audio_mode"]
-    assert inspect.signature(sample).parameters["audio_mode"].default == "Silence"
-    assert list(inspect.signature(runtime.refine).parameters)[-2:] == ["audio_vae", "audio_mode"]
-    assert inspect.signature(runtime.refine).parameters["audio_mode"].default == "Silence"
+    sample_parameters = inspect.signature(sample).parameters
+    assert list(sample_parameters)[-3:] == ["audio_vae", "audio_mode", "ic_iterations"]
+    assert sample_parameters["audio_mode"].default == "Silence"
+    assert sample_parameters["ic_iterations"].default == 1
+    assert "refinement_steps" not in options and "refinement_start" not in options
+    refine_parameters = inspect.signature(runtime.refine).parameters
+    assert list(refine_parameters)[-4:] == ["audio_vae", "audio_mode", "iterations", "reference_frames"]
+    assert refine_parameters["audio_mode"].default == "Silence"
+    assert refine_parameters["iterations"].default == 1
+    assert refine_parameters["reference_frames"].default is None
     assert inspect.signature(runtime.preflight).parameters["audio_mode"].default == "Silence"
 
 
