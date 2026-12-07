@@ -107,11 +107,13 @@ def disk_audio_node(cls, *, prefix=None, control_prefix='audio_', keep_disk_inpu
             if getattr(cls, 'INPUT_IS_LIST', False) and isinstance(value, list):
                 value = value[0] if value else spec[1]['default']
             controls[name[len(control_prefix):]] = value
-        # DiskLatent accepts controls beyond the wrapped method signature.
+        # Forward exactly the latent wrapper's controls, including separately
+        # named outputs, without consuming real node parameters.
         forwarded = {}
-        if extra_name is None and hasattr(original, '_vts_latent_original'):
+        if extra_name is None:
+            latent_controls = getattr(original, '_vts_latent_controls', ())
             forwarded = {key: kwargs.pop(key) for key in list(kwargs)
-                         if key.startswith('latent_') and key not in signature.parameters}
+                         if key in latent_controls and key not in signature.parameters}
         bound = signature.bind(*args, **kwargs)
         extra = bound.arguments.get(extra_name, {})
         values = [bound.arguments.get(name, extra.get(name)) for name in inputs]

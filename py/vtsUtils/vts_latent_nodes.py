@@ -133,6 +133,7 @@ def disk_latent_node(*, inputs=(), outputs=(), prefix, output_names=None, separa
             return transform_latent_result(result, outputs, names, controls, mode, separate, values)
 
         execute._vts_latent_original = original
+        execute._vts_latent_controls = frozenset(all_specs)
         setattr(cls, function_name, classmethod(execute) if is_classmethod else execute)
         cls.VTS_DISK_LATENT_SUPPORT = {"inputs": inputs, "outputs": supported_outputs}
         return cls
