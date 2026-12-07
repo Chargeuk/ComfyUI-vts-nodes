@@ -454,6 +454,23 @@ def materialize_audio(value, device_policy='Original', device='cpu', memo=None):
             memo[id(value)] = value.materialize(device=None if device_policy == 'Original' else
                                                ('cpu' if device_policy == 'CPU' else device))
         return memo[id(value)]
+    if isinstance(value, Mapping) and not isinstance(value, dict):
+        # Some loaders defer decoding behind the AUDIO Mapping interface.
+        # Keep other mapping types opaque and preserve all audio metadata.
+        try:
+            waveform = value['waveform']
+            value['sample_rate']
+        except KeyError:
+            return value
+        if not isinstance(waveform, torch.Tensor):
+            return value
+        if id(value) not in memo:
+            audio = dict(value)
+            if device_policy != 'Original':
+                waveform = waveform.to('cpu' if device_policy == 'CPU' else device)
+            audio['waveform'] = waveform
+            memo[id(value)] = audio
+        return memo[id(value)]
     if isinstance(value, dict):
         if isinstance(value.get('waveform'), torch.Tensor):
             return value

@@ -26,7 +26,8 @@ class VTSAudioToDisk:
     def save(self, audio, audio_format='FLAC', audio_bitrate_kbps='Auto',
              audio_output_dir='./tmp/diskaudio', audio_prefix='VTS_Audio_To_Disk',
              audio_device_policy='Original', audio_device='cpu'):
-        if audio_device_policy != 'Original':
+        # Lazy file-backed audio can be saved directly without decoding the clip.
+        if audio_device_policy != 'Original' and (isinstance(audio, DiskAudio) or not hasattr(audio, 'to_disk_audio')):
             audio = materialize_audio(audio, audio_device_policy, audio_device)
         return (save_audio(audio, audio_prefix, audio_output_dir, audio_format, audio_bitrate_kbps),)
 

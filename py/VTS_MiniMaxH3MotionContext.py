@@ -15,6 +15,7 @@ if import_dir not in sys.path:
     sys.path.append(import_dir)
 
 from vtsUtils import DiskImage
+from vts_disk_audio import materialize_audio
 
 
 _LOG = logging.getLogger("vts_h3_motion_context")
@@ -204,6 +205,7 @@ def _latent_audio_tail(context_latent, frame_count):
 
 
 def _encoded_audio_tail(audio_vae, audio, frame_count):
+    audio = materialize_audio(audio)
     waveform = audio.get("waveform") if isinstance(audio, dict) else None
     sample_rate = audio.get("sample_rate") if isinstance(audio, dict) else None
     if not isinstance(waveform, torch.Tensor) or waveform.ndim != 3 or sample_rate is None:
