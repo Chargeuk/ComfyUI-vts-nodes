@@ -94,7 +94,7 @@ def test_node_phase_flow_and_custom_schedule(monkeypatch, schedule, expected):
     monkeypatch.setattr(node, "preflight", lambda *a: None)
     monkeypatch.setattr(node.VTSMiniMaxH3SplitSampler.sample, "_vts_latent_original", lambda *a, **k: (original, None))
     monkeypatch.setattr(node.MiniMaxH3LatentUpscaleWithModel, "execute", lambda *a: (upscaled,))
-    monkeypatch.setattr(node, "refine", lambda *a: seen.append(a) or refined)
+    monkeypatch.setattr(node, "refine", lambda *a, **kw: seen.append(a) or refined)
     args.update(upscale_and_refine=True, clip=object(), video_vae=object(), upscale_model=object(),
                 refinement_sigma_schedule=schedule, refine_sigmas=torch.tensor([0.9, 0.4, 0.0]), refine_seed=-1)
     result = node.VTSMiniMaxH3SplitSamplerIC().sample(**args)
@@ -120,7 +120,7 @@ def test_enabled_outputs_use_independent_disk_controls(tmp_path, monkeypatch):
     monkeypatch.setattr(node, "preflight", lambda *a: None)
     monkeypatch.setattr(node.VTSMiniMaxH3SplitSampler.sample, "_vts_latent_original", lambda *a, **k: (original, None))
     monkeypatch.setattr(node.MiniMaxH3LatentUpscaleWithModel, "execute", lambda *a: (upscaled,))
-    monkeypatch.setattr(node, "refine", lambda *a: refined)
+    monkeypatch.setattr(node, "refine", lambda *a, **kw: refined)
     args.update(upscale_and_refine=True, clip=object(), video_vae=object(), upscale_model=object())
     first, second = node.VTSMiniMaxH3SplitSamplerIC().sample(
         **args, latent_return_type="DiskLatent", latent_output_dir=str(tmp_path),
@@ -330,7 +330,7 @@ def test_ic_hooks_cover_condition_preparation_and_preserve_audio(monkeypatch, ac
     monkeypatch.setattr(runtime.comfy.samplers, "sampler_object", lambda name: object())
     if acceleration == node._ACCEL[0]:
         monkeypatch.setattr(runtime, "prepare_timestep_data", lambda *a, **k: SimpleNamespace(cache_hit=True, sigmas=torch.tensor([0.5, 0.0])))
-        monkeypatch.setattr(runtime, "ICProjectionHooks", lambda *a: SimpleNamespace(inject=lambda: None, eject=lambda: None, curve_states=[]))
+        monkeypatch.setattr(runtime, "ICProjectionHooks", lambda *a: SimpleNamespace(inject=lambda: None, eject=lambda: None, set_step=lambda step: None, curve_states=[]))
     else:
         monkeypatch.setattr(runtime, "prepare_timestep_data", lambda *a, **k: pytest.fail("No-HF called provider"))
 
@@ -531,7 +531,7 @@ def test_ic_hyperflow_and_lms_disabled_ignore_paths(ic_model_roots, monkeypatch)
     draft = latent()
     monkeypatch.setattr(node.VTSMiniMaxH3SplitSampler.sample, "_vts_latent_original", lambda *a, **k: (draft, None))
     monkeypatch.setattr(node.MiniMaxH3LatentUpscaleWithModel, "execute", lambda *a: (draft,))
-    monkeypatch.setattr(node, "refine", lambda *a: draft)
+    monkeypatch.setattr(node, "refine", lambda *a, **kw: draft)
     args.update(upscale_and_refine=True, clip=object(), video_vae=object(), upscale_model=object(),
                 strength_ic=0, strength_lms=0, silence_path="sound.safetensors",
                 additional_ic_acceleration=node._ACCEL[1], timestep_source="../../bad", timestep_cache="../../bad",
@@ -560,7 +560,7 @@ def test_ic_resolves_cache_and_selected_reference_at_node_boundary(ic_model_root
     monkeypatch.setattr(node, "preflight", lambda *args: seen.append(args))
     monkeypatch.setattr(node.VTSMiniMaxH3SplitSampler.sample, "_vts_latent_original", lambda *a, **k: (draft, None))
     monkeypatch.setattr(node.MiniMaxH3LatentUpscaleWithModel, "execute", lambda *a: (draft,))
-    monkeypatch.setattr(node, "refine", lambda *args: seen.append(args) or draft)
+    monkeypatch.setattr(node, "refine", lambda *args, **kw: seen.append(args) or draft)
     args = node_args()
     args.update(upscale_and_refine=True, clip=object(), video_vae=object(), upscale_model=object(),
                 silence_path="sound.safetensors", timestep_source=source, timestep_cache="default",
@@ -655,7 +655,7 @@ def test_ic_original_audio_mode_skips_silence_lookup_and_preflight(monkeypatch):
     monkeypatch.setattr(node.ic_paths, "resolve_file", resolve)
     monkeypatch.setattr(node.VTSMiniMaxH3SplitSampler.sample, "_vts_latent_original", lambda *a, **k: (draft, None))
     monkeypatch.setattr(node.MiniMaxH3LatentUpscaleWithModel, "execute", lambda *a: (draft,))
-    monkeypatch.setattr(node, "refine", lambda *a: seen.append(a) or draft)
+    monkeypatch.setattr(node, "refine", lambda *a, **kw: seen.append(a) or draft)
     args.update(upscale_and_refine=True, clip=object(), video_vae=object(), upscale_model=object(),
                 strength_ic=0, strength_lms=0, additional_ic_acceleration=node._ACCEL[1],
                 audio_mode="Original draft audio", silence_path="../../not-resolved.safetensors")

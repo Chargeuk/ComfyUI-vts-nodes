@@ -54,6 +54,9 @@ def _load_images(images):
 @disk_latent_node(outputs=(0,), prefix="IC_Refine_VTS_Original",
                   separate_output=(1, 0, "IC_Refine_VTS_Refined"))
 class VTSMiniMaxH3ICRefine:
+    VTS_LATENT_WIDGETS_LAST = ("ic_iterations",)
+    VTS_AUDIO_WIDGETS_LAST = ("ic_iterations",)
+
     @classmethod
     def INPUT_TYPES(cls):
         existing = VTSMiniMaxH3SplitSamplerIC.INPUT_TYPES()["optional"]
@@ -67,6 +70,8 @@ class VTSMiniMaxH3ICRefine:
         optional["latent_device_policy"] = (["Original", "CPU", "Specified"], {"default": "Original",
             "tooltip": "Device for returned Tensor latents; DiskLatent keeps its standard storage behavior."})
         optional["latent_device"] = ("STRING", {"default": "cpu", "tooltip": "Target device when device policy is Specified."})
+        optional["ic_iterations"] = ("INT", {"default": 1, "min": 1,
+            "tooltip": "Repeat IC refinement using the fixed input video reference and the same seed on every pass."})
         return {"required": {
             "model": ("MODEL", {"tooltip": "MiniMax H3 model for the IC refinement pass."}),
             "clip": ("CLIP", {"tooltip": "H3 Qwen vision/text encoder for reference conditioning."}),
@@ -85,14 +90,16 @@ class VTSMiniMaxH3ICRefine:
                        "Number of supplied frames before any padding; use to trim decoded video.")
     FUNCTION = "execute"
     CATEGORY = "VTS/sampling"
-    DESCRIPTION = "Encode an existing H3 video and soundtrack, then run one IC refinement pass."
+    DESCRIPTION = "Encode an existing H3 video and soundtrack, then run IC refinement."
 
     def execute(self, model, clip, video_vae, audio_vae, images, audio, mode="Refine", audio_mode="Silence",
                 upscale_model=None, upscale_width=2560, upscale_height=1440, ic_lora="None",
                 hyperflow_lora="None", lms_lora="None", strength_ic=1.0, strength_lms=1.0,
                 additional_ic_acceleration=_ACCEL[0], refinement_sigma_schedule=_SCHEDULE[0], refine_sigmas=None,
                 refine_seed=0, refine_prompt="", silence_path="", timestep_source="", timestep_cache="",
-                canonical_basis_path="", latent_device_policy="Original", latent_device="cpu"):
+                canonical_basis_path="", latent_device_policy="Original", latent_device="cpu", ic_iterations=1):
+        if not isinstance(ic_iterations, int) or isinstance(ic_iterations, bool) or ic_iterations < 1:
+            raise ValueError("IC iterations must be a positive integer")
         if mode not in ("Refine", "Upscale & Refine"):
             raise ValueError(f"Unknown IC refine mode {mode!r}")
         if audio_mode not in ("Silence", "Input Audio"):
@@ -147,7 +154,7 @@ class VTSMiniMaxH3ICRefine:
         result = refine(model, original, target, clip, video_vae, ic_lora, hyperflow_lora, lms_lora,
                         strength_ic, strength_lms, additional_ic_acceleration, ic_sigmas, refine_seed,
                         refine_prompt, silence_path, timestep_source, timestep_cache, canonical_basis_path,
-                        audio_vae, helper_audio_mode)
+                        audio_vae, helper_audio_mode, iterations=ic_iterations, reference_frames=images)
         return (materialize_latents(original, latent_device_policy, latent_device),
                 materialize_latents(result, latent_device_policy, latent_device), count)
 

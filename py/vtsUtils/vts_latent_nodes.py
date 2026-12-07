@@ -100,6 +100,8 @@ def disk_latent_node(*, inputs=(), outputs=(), prefix, output_names=None, separa
             def input_types(current_cls):
                 schema = copy.deepcopy(original_inputs(current_cls))
                 schema.setdefault("optional", {}).update(copy.deepcopy(all_specs))
+                for name in getattr(current_cls, "VTS_LATENT_WIDGETS_LAST", ()):
+                    schema["optional"][name] = schema["optional"].pop(name)
                 return schema
 
             cls.INPUT_TYPES = input_types

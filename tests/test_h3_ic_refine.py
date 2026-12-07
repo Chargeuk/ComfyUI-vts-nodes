@@ -46,7 +46,7 @@ def patch_pipeline(monkeypatch):
     seen = []
     monkeypatch.setattr(node, "prepare_ic_options",
                         lambda *a: (torch.tensor([0.5, 0.0]), "silence", "source", "cache", "basis"))
-    def fake_refine(*a):
+    def fake_refine(*a, **kwargs):
         seen.append(a)
         a[2]["samples"].tensors[0].add_(7)
         return {"samples": NestedTensor((a[2]["samples"].tensors[0], a[1]["samples"].tensors[1]))}

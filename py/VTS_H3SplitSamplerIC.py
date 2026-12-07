@@ -6,6 +6,7 @@ import sys
 import time
 
 import comfy.samplers
+import comfy.nested_tensor
 import nodes
 from comfy_extras.nodes_minimax_h3 import MiniMaxH3LatentUpscaleWithModel
 
@@ -56,6 +57,8 @@ def prepare_ic_options(refinement_sigma_schedule, refine_sigmas, audio_mode, sil
 @disk_latent_node(inputs=("latent_image",), outputs=(0,), prefix="Split_Sampler_IC_VTS",
                   separate_output=(1, 0, "Split_Sampler_IC_VTS_Upscaled"))
 class VTSMiniMaxH3SplitSamplerIC:
+    VTS_LATENT_WIDGETS_LAST = ("ic_iterations",)
+
     @classmethod
     def INPUT_TYPES(cls):
         original = VTSMiniMaxH3SplitSampler.INPUT_TYPES()
@@ -98,6 +101,8 @@ class VTSMiniMaxH3SplitSamplerIC:
             "canonical_basis_path": (ic_paths.basis_options(), {"default": ic_paths.AUTO, "tooltip": "Auto uses the registered stock Ref2VA basis; select a registered model for a custom basis."}),
             "audio_mode": (list(AUDIO_MODES), {"default": AUDIO_MODES[0], "tooltip": "Choose the audio context for video refinement. Original draft audio may improve lip sync experimentally; the original soundtrack is always preserved."}),
         })
+        optional["ic_iterations"] = ("INT", {"default": 1, "min": 1,
+            "tooltip": "Repeat IC refinement using the fixed original draft reference and the same seed on every pass."})
         return {"required": required, "optional": optional}
 
     RETURN_TYPES = ("LATENT", "LATENT")
@@ -112,9 +117,11 @@ class VTSMiniMaxH3SplitSamplerIC:
                lms_lora="None", strength_ic=1.0, strength_lms=1.0,
                additional_ic_acceleration=_ACCEL[0], refinement_sigma_schedule=_SCHEDULE[0], refine_sigmas=None,
                refine_seed=-1, refine_prompt="", silence_path="", timestep_source="", timestep_cache="",
-               canonical_basis_path="", audio_vae=None, audio_mode=AUDIO_MODES[0]):
+               canonical_basis_path="", audio_vae=None, audio_mode=AUDIO_MODES[0], ic_iterations=1):
         started = time.monotonic()
         if upscale_and_refine:
+            if not isinstance(ic_iterations, int) or isinstance(ic_iterations, bool) or ic_iterations < 1:
+                raise ValueError("IC iterations must be a positive integer")
             _validate_audio_mode(audio_mode)
             if upscale_model is None or clip is None or video_vae is None:
                 raise ValueError("IC refinement requires an upscaler, CLIP and video VAE")
@@ -133,12 +140,16 @@ class VTSMiniMaxH3SplitSamplerIC:
             logging.info("[VTS IC] Draft complete in %.1fs; IC disabled", time.monotonic() - started)
             return original, None
         logging.info("[VTS IC] Draft complete; applying learned latent upscaler")
-        upscaled = MiniMaxH3LatentUpscaleWithModel.execute(upscale_model, original, upscale_width, upscale_height)[0]
+        # The native upscaler may return its input unchanged, so protect the draft.
+        target = original.copy()
+        target["samples"] = comfy.nested_tensor.NestedTensor(tuple(t.clone() for t in _av_samples(original).tensors))
+        upscaled = MiniMaxH3LatentUpscaleWithModel.execute(upscale_model, target, upscale_width, upscale_height)[0]
         _av_samples(upscaled)
         out = refine(model, original, upscaled, clip, video_vae, ic_lora, hyperflow_lora, lms_lora,
                      strength_ic, strength_lms, additional_ic_acceleration, ic_sigmas,
                      seed if refine_seed == -1 else refine_seed, refine_prompt, silence_path,
-                     timestep_source, timestep_cache, canonical_basis_path, audio_vae, audio_mode)
+                     timestep_source, timestep_cache, canonical_basis_path, audio_vae, audio_mode,
+                     iterations=ic_iterations)
         logging.info("[VTS IC] Draft and refinement complete in %.1fs", time.monotonic() - started)
         return original, out
 

@@ -42,7 +42,7 @@ class RegisteredICRefineTests(unittest.TestCase):
         disk_audio_node(cls, prefix="VTSMiniMaxH3ICRefine")
         self.assertEqual(cls.VTS_DISK_AUDIO_SUPPORT["inputs"], ["audio"])
         seen = []
-        def refine(*args):
+        def refine(*args, **kwargs):
             seen.append(args[-1])
             target_video = args[2]["samples"].tensors[0]
             target_video.add_(7)
@@ -111,7 +111,7 @@ class RegisteredICRefineTests(unittest.TestCase):
             mock.patch.object(node, "prepare_ic_options",
                               return_value=(torch.tensor([0.5, 0]), "", "", "", "")),
             mock.patch.object(audio_vae, "encode", wraps=audio_vae.encode) as encode,
-            mock.patch.object(node, "refine", side_effect=lambda *args: args[2]),
+            mock.patch.object(node, "refine", side_effect=lambda *args, **kwargs: args[2]),
         ):
             original, refined, frame_count = RegisteredNode().execute(
                 model=object(), clip=object(), video_vae=VideoVAE(), audio_vae=audio_vae,
@@ -155,7 +155,7 @@ class RegisteredICRefineTests(unittest.TestCase):
             tempfile.TemporaryDirectory() as directory,
             mock.patch.object(node, "prepare_ic_options",
                               return_value=(torch.tensor([0.5, 0]), "", "", "", "")),
-            mock.patch.object(node, "refine", side_effect=lambda *args: args[2]),
+            mock.patch.object(node, "refine", side_effect=lambda *args, **kwargs: args[2]),
             mock.patch.object(node.MiniMaxH3LatentUpscaleWithModel, "execute",
                               side_effect=lambda model, target, width, height: (target,)),
         ):
@@ -201,7 +201,7 @@ class RegisteredICRefineTests(unittest.TestCase):
             mock.patch.object(disk, "materialize", side_effect=materialize),
             mock.patch.object(node, "prepare_ic_options",
                               return_value=(torch.tensor([0.5, 0]), "", "", "", "")),
-            mock.patch.object(node, "refine", side_effect=lambda *args: args[2]),
+            mock.patch.object(node, "refine", side_effect=lambda *args, **kwargs: args[2]),
         ):
             _, _, count = RegisteredNode().execute(
                 model=object(), clip=object(), video_vae=vae, audio_vae=AudioVAE(),

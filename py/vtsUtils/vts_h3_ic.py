@@ -258,14 +258,15 @@ def _silence(path, audio, audio_vae=None):
     return value[..., :audio.shape[-1]].to(device=audio.device, dtype=audio.dtype).contiguous()
 
 
-def _reference(clip, vae, draft, width, height, prompt):
+def _reference(clip, vae, draft, width, height, prompt, reference_frames=None):
     video, audio = draft["samples"].tensors
     if video.shape[0] != 1:
         raise ValueError("Native MiniMax H3 IC reference conditioning supports batch size 1")
     length = sum(FRAME_PER_TOKEN[i % len(FRAME_PER_TOKEN)] for i in range(video.shape[2]))
     if length > 124:
         logging.warning("[VTS IC] %d frames exceed the published 124-frame IC reference context; attempting the full sequence", length)
-    frames = vae.decode_tiled(video, tile_x=64, tile_y=64, overlap=16)
+    frames = reference_frames if reference_frames is not None else vae.decode_tiled(
+        video, tile_x=64, tile_y=64, overlap=16)
     if frames.ndim == 5 and frames.shape[0] == 1:
         frames = frames[0]
     if frames.ndim != 4 or frames.shape[0] != length:
@@ -284,8 +285,10 @@ def _reference(clip, vae, draft, width, height, prompt):
 def refine(model, draft, upscaled, clip, vae, ic_lora, hyperflow_lora, lms_lora,
            strength_ic, strength_lms, acceleration, sigmas, seed, prompt,
            silence_path, timestep_source, timestep_cache, canonical_basis_path, audio_vae=None,
-           audio_mode=AUDIO_MODES[0]):
+           audio_mode=AUDIO_MODES[0], *, iterations=1, reference_frames=None):
     _validate_audio_mode(audio_mode)
+    if not isinstance(iterations, int) or isinstance(iterations, bool) or iterations < 1:
+        raise ValueError("IC iterations must be a positive integer")
     started = time.monotonic()
     video, audio = draft["samples"].tensors
     if video.shape[0] != 1:
@@ -303,12 +306,11 @@ def refine(model, draft, upscaled, clip, vae, ic_lora, hyperflow_lora, lms_lora,
     if (target_video.ndim != 5 or target_video.shape[:3] != video.shape[:3]
             or not torch.isfinite(target_video).all()):
         raise ValueError("IC upscaled video must preserve draft batch, channels and frame count and contain finite values")
-    conditioning = _reference(clip, vae, draft, target_video.shape[-1] * 16, target_video.shape[-2] * 16, prompt)
+    reference_args = (clip, vae, draft, target_video.shape[-1] * 16, target_video.shape[-2] * 16, prompt)
+    conditioning = (_reference(*reference_args) if reference_frames is None else
+                    _reference(*reference_args, reference_frames=reference_frames))
     # The sampler may write in-place; never expose the draft soundtrack to it.
-    sampling_audio = _silence(silence_path, audio, audio_vae) if audio_mode == AUDIO_MODES[0] else audio.clone()
-    internal = upscaled.copy()
-    internal["samples"] = comfy.nested_tensor.NestedTensor((target_video, sampling_audio))
-    internal.pop("noise_mask", None)
+    audio_context = _silence(silence_path, audio, audio_vae) if audio_mode == AUDIO_MODES[0] else audio
     # Clones share the underlying model and object-patch backup dictionary.
     # Preserve the incoming state, which may already include a sampling patch.
     original_sampling = model.model.model_sampling
@@ -318,75 +320,85 @@ def refine(model, draft, upscaled, clip, vae, ic_lora, hyperflow_lora, lms_lora,
     original_patches = dict(getattr(model, "object_patches", {}))
     original_transformer_options = dict(getattr(model, "model_options", {}).get("transformer_options", {}))
     refined_model = MiniMaxH3SigmaShift.execute(model, 12.0, 12.0)[0]
-    dm = refined_model.model.diffusion_model
     hooks = []
     projection = None
-    if acceleration == "Published recipe — HyperFlow":
-        hf_path = _path(hyperflow_lora)
-        if not timestep_cache:
-            raise ValueError("HyperFlow refinement requires a timestep cache directory")
-        logging.info("[VTS IC] Preparing HyperFlow timestep data")
-        provider = prepare_timestep_data(sigmas, hf_path, timestep_source or None, timestep_cache)
-        logging.info("[VTS IC] Timestep cache %s", "hit" if provider.cache_hit else "prepared")
-        projection = ICProjectionHooks(dm, provider)
-        hooks.append(projection)
-        logging.info("[VTS IC] Loading and mapping HyperFlow adapter")
-        hf, meta = _load_adapter(hf_path)
-        try:
-            alpha, rank = float(meta["lora_alpha"]), float(meta["lora_rank"])
-        except (KeyError, ValueError) as exc:
-            raise ValueError("HyperFlow adapter metadata requires lora_alpha and lora_rank") from exc
-        if not math.isfinite(alpha) or not math.isfinite(rank) or rank <= 0:
-            raise ValueError("Invalid HyperFlow LoRA rank or alpha")
-        hooks.extend(diffusers_hooks(dm, _diffusers_pairs(hf, hyperflow=True), alpha=alpha))
-        del hf
-    elif acceleration != "No additional HyperFlow — experimental":
-        raise ValueError(f"Unknown IC acceleration setting {acceleration!r}")
-    if strength_ic:
-        logging.info("[VTS IC] Loading and mapping IC adapter")
-        ic, _ = _load_adapter(_path(ic_lora))
-        hooks.extend(diffusers_hooks(dm, _diffusers_pairs(ic), strength_ic))
-        del ic
-    else:
-        logging.warning("[VTS IC] IC adapter strength is zero; this explicitly disables the adapter during refinement")
-    if strength_lms:
-        logging.info("[VTS IC] Loading and mapping LMS adapter")
-        lms, _ = _load_adapter(_path(lms_lora))
-        curves = {k: v for k, v in lms.items() if _CURVE.fullmatch(k) or _CURVE_ALPHA.fullmatch(k)}
-        ordinary = {k: v for k, v in lms.items() if k not in curves}
-        curve_hooks = _curve_hooks(refined_model, curves, strength_lms, canonical_basis_path)
-        if projection is not None and curve_hooks:
-            projection.curve_states.append(curve_hooks[0])
-        hooks.extend(curve_hooks)
-        if ordinary:
-            hooks.extend(native_lora_hooks(refined_model, ordinary, strength_lms))
-        del lms, curves, ordinary, curve_hooks
-    samples = internal["samples"]
-    noise = comfy.sample.prepare_noise(samples, seed, internal.get("batch_index"))
-    noise = comfy.nested_tensor.NestedTensor((noise.tensors[0], torch.zeros_like(noise.tensors[1])))
-    mask = comfy.nested_tensor.NestedTensor((torch.ones_like(target_video[:, :1]), torch.zeros_like(sampling_audio[:, :1])))
-    preview = latent_preview.prepare_callback(refined_model, len(sigmas) - 1)
-
-    def callback(index, x0, x, total):
-        logging.info("[VTS IC] Refinement step %d/%d", index + 1, total)
-        preview(index, x0, x, total)
-        if projection is not None and index + 1 < len(sigmas) - 1:
-            projection.set_step(index + 1)
-
-    def sample():
-        return comfy.sample.sample_custom(refined_model, noise, 1.0, comfy.samplers.sampler_object("euler"),
-                                          sigmas, conditioning, conditioning, samples, noise_mask=mask,
-                                          callback=callback, disable_pbar=not comfy.utils.PROGRESS_BAR_ENABLED, seed=seed)
-    logging.info("[VTS IC] Starting refinement; %d steps", len(sigmas) - 1)
     try:
+        dm = refined_model.model.diffusion_model
+        if acceleration == "Published recipe — HyperFlow":
+            hf_path = _path(hyperflow_lora)
+            if not timestep_cache:
+                raise ValueError("HyperFlow refinement requires a timestep cache directory")
+            logging.info("[VTS IC] Preparing HyperFlow timestep data")
+            provider = prepare_timestep_data(sigmas, hf_path, timestep_source or None, timestep_cache)
+            logging.info("[VTS IC] Timestep cache %s", "hit" if provider.cache_hit else "prepared")
+            projection = ICProjectionHooks(dm, provider)
+            hooks.append(projection)
+            logging.info("[VTS IC] Loading and mapping HyperFlow adapter")
+            hf, meta = _load_adapter(hf_path)
+            try:
+                alpha, rank = float(meta["lora_alpha"]), float(meta["lora_rank"])
+            except (KeyError, ValueError) as exc:
+                raise ValueError("HyperFlow adapter metadata requires lora_alpha and lora_rank") from exc
+            if not math.isfinite(alpha) or not math.isfinite(rank) or rank <= 0:
+                raise ValueError("Invalid HyperFlow LoRA rank or alpha")
+            hooks.extend(diffusers_hooks(dm, _diffusers_pairs(hf, hyperflow=True), alpha=alpha))
+            del hf
+        elif acceleration != "No additional HyperFlow — experimental":
+            raise ValueError(f"Unknown IC acceleration setting {acceleration!r}")
+        if strength_ic:
+            logging.info("[VTS IC] Loading and mapping IC adapter")
+            ic, _ = _load_adapter(_path(ic_lora))
+            hooks.extend(diffusers_hooks(dm, _diffusers_pairs(ic), strength_ic))
+            del ic
+        else:
+            logging.warning("[VTS IC] IC adapter strength is zero; this explicitly disables the adapter during refinement")
+        if strength_lms:
+            logging.info("[VTS IC] Loading and mapping LMS adapter")
+            lms, _ = _load_adapter(_path(lms_lora))
+            curves = {k: v for k, v in lms.items() if _CURVE.fullmatch(k) or _CURVE_ALPHA.fullmatch(k)}
+            ordinary = {k: v for k, v in lms.items() if k not in curves}
+            curve_hooks = _curve_hooks(refined_model, curves, strength_lms, canonical_basis_path)
+            if projection is not None and curve_hooks:
+                projection.curve_states.append(curve_hooks[0])
+            hooks.extend(curve_hooks)
+            if ordinary:
+                hooks.extend(native_lora_hooks(refined_model, ordinary, strength_lms))
+            del lms, curves, ordinary, curve_hooks
+        preview = latent_preview.prepare_callback(refined_model, len(sigmas) - 1)
+        # Identity upscaling can leave target and fixed reference sharing storage.
+        shares_reference = (target_video.device == video.device and
+                            target_video.untyped_storage().data_ptr() == video.untyped_storage().data_ptr())
+        current_video = target_video.clone() if shares_reference else target_video
+
+        def callback(index, x0, x, total):
+            logging.info("[VTS IC] Refinement step %d/%d", index + 1, total)
+            preview(index, x0, x, total)
+            if projection is not None and index + 1 < len(sigmas) - 1:
+                projection.set_step(index + 1)
+
         with patcher_adapters(refined_model, hooks, list(dm.blocks) + list(dm.token_refiner.blocks)):
-            result = sample()
-        if not isinstance(result, comfy.nested_tensor.NestedTensor) or len(result.tensors) != 2:
-            raise ValueError("IC sampler returned an invalid H3 audio/video latent")
-        if result.tensors[0].shape != target_video.shape or not torch.isfinite(result.tensors[0]).all():
-            raise ValueError("IC sampler returned an incompatible or non-finite video latent")
+            for iteration in range(iterations):
+                logging.info("[VTS IC] Refinement pass %d/%d; %d steps", iteration + 1, iterations, len(sigmas) - 1)
+                if projection is not None:
+                    projection.set_step(0)
+                # Samplers may mutate both streams; start each pass with private audio.
+                sampling_audio = audio_context.clone()
+                samples = comfy.nested_tensor.NestedTensor((current_video, sampling_audio))
+                noise = comfy.sample.prepare_noise(samples, seed, upscaled.get("batch_index"))
+                noise = comfy.nested_tensor.NestedTensor((noise.tensors[0], torch.zeros_like(noise.tensors[1])))
+                mask = comfy.nested_tensor.NestedTensor((torch.ones_like(current_video[:, :1]),
+                                                         torch.zeros_like(sampling_audio[:, :1])))
+                result = comfy.sample.sample_custom(
+                    refined_model, noise, 1.0, comfy.samplers.sampler_object("euler"), sigmas,
+                    conditioning, conditioning, samples, noise_mask=mask, callback=callback,
+                    disable_pbar=not comfy.utils.PROGRESS_BAR_ENABLED, seed=seed)
+                if not isinstance(result, comfy.nested_tensor.NestedTensor) or len(result.tensors) != 2:
+                    raise ValueError("IC sampler returned an invalid H3 audio/video latent")
+                if result.tensors[0].shape != target_video.shape or not torch.isfinite(result.tensors[0]).all():
+                    raise ValueError("IC sampler returned an incompatible or non-finite video latent")
+                current_video = result.tensors[0]
         out = upscaled.copy()
-        out["samples"] = comfy.nested_tensor.NestedTensor((result.tensors[0], audio))
+        out["samples"] = comfy.nested_tensor.NestedTensor((current_video, audio))
         return out
     finally:
         if projection is not None:
