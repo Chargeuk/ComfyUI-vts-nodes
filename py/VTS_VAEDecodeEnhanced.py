@@ -251,6 +251,7 @@ class VTS_VAEDecodeEnhanced(VTS_VAEDecodeTiled):
         options['frame_limit'] = kwargs.pop('merserk_frame_limit', 10)
         options['_png_encode_workers'] = kwargs.pop('merserk_png_encode_workers', 2)
         options['_upload_format'] = kwargs.pop('merserk_upload_format', 'PNG')
+        options['_upload_chunk_mib'] = kwargs.pop('merserk_upload_chunk_mib', 0.25)
         multiplier = int(options.pop('interpolation_multiplier', 1))
         if multiplier not in (1, 2, 3, 4, 8):
             raise ValueError('Merserk interpolation multiplier must be 1, 2, 3, 4 or 8.')
@@ -490,6 +491,9 @@ def _inputs_with_gpu_stabilization(cls):
         'default': 2, 'min': 1, 'step': 1, 'tooltip': 'Concurrent PNG encoders for Merserk uploads.'})
     inputs['optional']['merserk_upload_format'] = (['PNG', 'Uncompressed'], {
         'default': 'PNG', 'tooltip': 'Upload PNG or uncompressed RGB/RGBA frames to a compatible Merserk server.'})
+    inputs['optional']['merserk_upload_chunk_mib'] = ('FLOAT', {
+        'default': 0.25, 'min': 0.001, 'max': 16.0, 'step': 0.001,
+        'tooltip': 'Maximum upload chunk size in MiB. Non-default values require a compatible Merserk server.'})
     return inputs
 VTS_VAEDecodeEnhanced.INPUT_TYPES = _inputs_with_gpu_stabilization
 
@@ -509,7 +513,7 @@ SHARED_SETTINGS = (
     'merserk_divisible_by', 'merserk_crop', 'merserk_scale_type', 'merserk_vsr_quality',
     'merserk_interpolation_multiplier', 'merserk_gpu_stabilization',
     'merserk_frame_limit', 'merserk_gpu_interpolation_motion', 'merserk_downscaling',
-    'merserk_png_encode_workers', 'merserk_upload_format',
+    'merserk_png_encode_workers', 'merserk_upload_format', 'merserk_upload_chunk_mib',
 )
 
 
@@ -525,7 +529,7 @@ def _effective_settings(local, linked=None):
                 for key, spec in specs.items()}
     defaults.update({key: local[key] for key in SHARED_SETTINGS if key in local})
     if linked is not None:
-        legacy_optional = {'merserk_downscaling', 'merserk_png_encode_workers', 'merserk_upload_format'}
+        legacy_optional = {'merserk_downscaling', 'merserk_png_encode_workers', 'merserk_upload_format', 'merserk_upload_chunk_mib'}
         if not isinstance(linked, dict) or not (set(SHARED_SETTINGS) - legacy_optional <= set(linked) <= set(SHARED_SETTINGS)):
             raise ValueError('Invalid VAE Decode VTS (Enhanced) settings bundle.')
         defaults.update(linked)
@@ -542,7 +546,8 @@ class VTS_VAEDecodeEnhancedSettings:
         # Older API workflows omit the newly added control.
         workers = specs.pop('merserk_png_encode_workers')
         upload_format = specs.pop('merserk_upload_format')
-        return {'required': specs, 'optional': {'merserk_png_encode_workers': workers, 'merserk_upload_format': upload_format}}
+        upload_chunk = specs.pop('merserk_upload_chunk_mib')
+        return {'required': specs, 'optional': {'merserk_png_encode_workers': workers, 'merserk_upload_format': upload_format, 'merserk_upload_chunk_mib': upload_chunk}}
 
     RETURN_TYPES = ('VTS_VAE_DECODE_ENHANCED_SETTINGS',)
     RETURN_NAMES = ('settings',)

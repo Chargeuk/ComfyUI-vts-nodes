@@ -89,6 +89,37 @@ class TemporalNodeTests(unittest.TestCase):
         params=dict(enable_scaling=False,nr_passes=2,shimmer_suppression=.6)
         params.update(kwargs)
         return self.node.enhance(self.images,**params)[0]
+    def test_upload_chunk_negotiation_and_validation(self):
+        class ChunkSocket(Socket):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.chunk_lengths = []
+            def send(self, data):
+                if isinstance(data, bytes):
+                    self.chunk_lengths.append(len(data))
+                return super().send(data)
+        for fmt in ('PNG', 'Uncompressed'):
+            with self.subTest(format=fmt), patch.object(module, 'connect', ChunkSocket):
+                Socket.ready_fields = {'upload_chunk_bytes': 1049}
+                if fmt == 'Uncompressed':
+                    Socket.ready_fields['input_format'] = 'raw'
+                self.run_node(_upload_format=fmt, _upload_chunk_mib=0.001)
+                connection = ChunkSocket.instances[-1]
+                self.assertEqual(connection.setup['upload_chunk_bytes'], 1049)
+                self.assertTrue(any(n == 1049 for n in connection.chunk_lengths))
+                self.assertTrue(all(n <= 1049 for n in connection.chunk_lengths))
+                for ack in (None, 1048, True):
+                    Socket.ready_fields['upload_chunk_bytes'] = ack
+                    with self.assertRaisesRegex(ValueError, 'did not confirm.*upload chunk size'):
+                        self.run_node(_upload_format=fmt, _upload_chunk_mib=0.001)
+                    self.assertEqual(ChunkSocket.instances[-1].frames, [])
+        Socket.ready_fields = {}
+        self.run_node()
+        self.assertNotIn('upload_chunk_bytes', Socket.instances[-1].setup)
+        for value in (float('nan'), float('inf'), 0, 16.001, True):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, 'upload chunk size'):
+                self.run_node(_upload_chunk_mib=value)
+
     def test_raw_upload_negotiation_and_pixels(self):
         original_save = Image.Image.save
         def guarded_save(image, *args, **kwargs):
@@ -661,6 +692,32 @@ class DirectOutputTests(unittest.TestCase):
     def run_direct(self, directory, **kw):
         return self.node.enhance(self.images, enable_scaling=False, return_type='DiskImage',
                                  output_dir=directory, _enhanced_output=True, **kw)[0]
+
+    def test_direct_upload_chunk_acknowledgement(self):
+        class ChunkDirectSocket(DirectSocket):
+            ack = 1049
+            instances = []
+            def send(self, data):
+                if isinstance(data, str) and json.loads(data).get('type') == 'direct_confirm':
+                    self.messages.put(json.dumps(dict(type='ready', version=3, chunk_bytes=module.CHUNK_BYTES,
+                        output_count=self.output_count, width=self.setup['target_width'], height=self.setup['target_height'],
+                        channels=self.setup['channels'], direct_output=True, frame_limit=self.setup['frame_limit'],
+                        upload_chunk_bytes=self.ack)))
+                    return
+                return super().send(data)
+        for ack in (1049, None, 1048):
+            ChunkDirectSocket.instances = []
+            ChunkDirectSocket.ack = ack
+            with self.subTest(ack=ack), tempfile.TemporaryDirectory() as directory, \
+                 patch.object(module, 'connect', ChunkDirectSocket), patch.object(module, '_windows_path', str):
+                if ack == 1049:
+                    self.run_direct(directory, _direct_disk_write=True, _upload_chunk_mib=0.001)
+                    self.assertEqual(ChunkDirectSocket.instances[-1].setup['upload_chunk_bytes'], 1049)
+                else:
+                    with self.assertRaisesRegex(ValueError, 'did not confirm.*upload chunk size'):
+                        self.run_direct(directory, _direct_disk_write=True, _upload_chunk_mib=0.001)
+                    self.assertEqual(len(ChunkDirectSocket.instances), 1)
+                    self.assertEqual(ChunkDirectSocket.instances[0].frames, [])
 
     def test_upload_summary_direct_counts_bytes_and_credits(self):
         class MeasuringDirectSocket(DirectSocket):

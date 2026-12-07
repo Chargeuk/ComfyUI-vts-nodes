@@ -2,6 +2,7 @@
 import io
 import json
 import logging
+import math
 import os
 import shutil
 import secrets
@@ -239,7 +240,11 @@ class VTSMerserkTemporalEnhance(ScaleToMinDimensions):
                 start_sequence=0, num_workers=1, webp_lossless=True,
                 _frame_observer=None, _enhanced_output=False, _direct_disk_write=False,
                 _direct_tail_indices=None, gpu_stabilization=False, frame_limit=10,
-                gpu_interpolation_motion=False, _downscale_after_merserk=False, _png_encode_workers=3, _upload_format="PNG"):
+                gpu_interpolation_motion=False, _downscale_after_merserk=False, _png_encode_workers=3, _upload_format="PNG", _upload_chunk_mib=0.25):
+        if (isinstance(_upload_chunk_mib, bool) or not isinstance(_upload_chunk_mib, (int, float))
+                or not math.isfinite(_upload_chunk_mib) or not 0.001 <= _upload_chunk_mib <= 16):
+            raise ValueError('Merserk upload chunk size must be finite and between 0.001 and 16 MiB.')
+        upload_chunk_bytes = round(_upload_chunk_mib * 1024 * 1024)
         if _upload_format not in ("PNG", "Uncompressed"):
             raise ValueError("Unknown Merserk upload format.")
         raw_upload = _upload_format == "Uncompressed"
@@ -446,6 +451,9 @@ class VTSMerserkTemporalEnhance(ScaleToMinDimensions):
                     target_height=th, channels=channels, frame_count=count, enable_neural_rendering=enable_neural_rendering,
                     vsr_quality={'Low':1,'Medium':2,'High':3,'Ultra':4}[vsr_quality],
                     parameters=parameters, timeout_seconds=timeout_seconds, frame_limit=frame_limit)
+                # Omit the default to remain compatible with older servers.
+                if upload_chunk_bytes != CHUNK_BYTES:
+                    setup['upload_chunk_bytes'] = upload_chunk_bytes
                 if raw_upload:
                     setup['input_format'] = 'raw'
                 if late_downscale:
@@ -463,6 +471,8 @@ class VTSMerserkTemporalEnhance(ScaleToMinDimensions):
                     try:
                         ready = self._ready(socket, timeout_seconds)
                     except MerserkStartupError as exc:
+                        if upload_chunk_bytes != CHUNK_BYTES and isinstance(exc.__cause__, MerserkServerError) and str(exc.__cause__.message).startswith('Unknown sequence settings.'):
+                            raise ValueError('Merserk rejected the requested upload chunk size; update the server: ' + str(exc)) from exc
                         if raw_upload and isinstance(exc.__cause__, MerserkServerError) and str(exc.__cause__.message).startswith('Unknown sequence settings.'):
                             raise ValueError('Merserk rejected uncompressed upload setup; update the server: ' + str(exc)) from exc
                         raise
@@ -472,6 +482,8 @@ class VTSMerserkTemporalEnhance(ScaleToMinDimensions):
                         raise MerserkStartupError('Merserk did not become ready before upload.') from exc
                     expected = dict(type='ready',version=3 if direct_active else setup['version'],output_count=output_count,
                                     width=tw,height=th,channels=channels,chunk_bytes=CHUNK_BYTES)
+                    if upload_chunk_bytes != CHUNK_BYTES and (type(ready.get('upload_chunk_bytes')) is not int or ready['upload_chunk_bytes'] != upload_chunk_bytes):
+                        raise ValueError('Merserk server did not confirm the requested upload chunk size; update the server.')
                     if raw_upload and ready.get('input_format') != 'raw':
                         raise ValueError('Merserk server does not support uncompressed uploads; update the server.')
                     if late_downscale and ready.get('downscale_after_merserk') is not True:
@@ -607,9 +619,9 @@ class VTSMerserkTemporalEnhance(ScaleToMinDimensions):
                                             next_index += 1
                                         stage_start = time.monotonic()
                                         socket.send(json.dumps(dict(type='frame',index=index,bytes=len(frame_bytes))))
-                                        for offset in range(0,len(frame_bytes),CHUNK_BYTES):
+                                        for offset in range(0,len(frame_bytes),upload_chunk_bytes):
                                             if stopped.is_set(): return
-                                            socket.send(frame_bytes[offset:offset+CHUNK_BYTES])
+                                            socket.send(frame_bytes[offset:offset+upload_chunk_bytes])
                                         record('send', stage_start)
                                         total_bytes += len(frame_bytes)
                                         if index == 0:
@@ -625,7 +637,7 @@ class VTSMerserkTemporalEnhance(ScaleToMinDimensions):
                             end_elapsed = time.monotonic() - end_start
                             elapsed = time.monotonic() - started
                             # Worker totals sum concurrent work; send time includes socket backpressure.
-                            LOG.info('Merserk upload complete: mode=%s frame_limit=%d frames=%d bytes=%d format=%s '
+                            LOG.info('Merserk upload complete: mode=%s frame_limit=%d frames=%d bytes=%d format=%s upload_chunk_bytes=%d '
                                      'elapsed_s=%.3f MiB_per_s=%.3f setup_ready_s=%.3f first_frame_s=%.3f '
                                      'credit_count=%d credit_total_s=%.3f credit_max_s=%.3f '
                                      'prepare_total_s=%.3f prepare_max_s=%.3f '
@@ -634,7 +646,7 @@ class VTSMerserkTemporalEnhance(ScaleToMinDimensions):
                                      'peak_ready_frames=%d peak_ready_bytes=%d '
                                      'send_total_s=%.3f send_max_s=%.3f end_send_s=%.3f '
                                      '(prepare/%s totals are worker-seconds; send time includes socket buffering/backpressure)',
-                                     'direct' if direct_active else 'streamed', frame_limit, count, total_bytes, _upload_format,
+                                     'direct' if direct_active else 'streamed', frame_limit, count, total_bytes, _upload_format, upload_chunk_bytes,
                                      elapsed, total_bytes / (1024 * 1024) / elapsed if elapsed else 0.0,
                                      setup_elapsed, first_frame, credit_count, totals['credit'], maxima['credit'],
                                      totals['prepare'], maxima['prepare'], payload_kind, totals['png'],
