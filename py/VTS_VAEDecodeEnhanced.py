@@ -166,10 +166,17 @@ def _decode_tiles(vae, latent, decode_piece, tile_x, tile_y, overlap, tile_t, ov
 class _PreparedCapture:
     """Collect selected prepared frames, staging disk files without retaining a batch."""
     def __init__(self, count, start, end, controls):
-        if type(start) is not int or type(end) is not int or start < 0 or start >= count or end < -1 or (end != -1 and end < start):
-            raise ValueError('Pre-Merserk frame range must have a valid non-negative start and an end of -1 or at least start.')
-        self.start, self.end = start, min(count - 1, end if end != -1 else count - 1)
-        self.count = self.end - self.start + 1
+        if type(start) is not int or type(end) is not int or count <= 0:
+            raise ValueError('Pre-Merserk frame range needs integer indices and a nonempty source.')
+        if start < 0:
+            start += count
+        if end < 0:
+            end += count
+        if not 0 <= start < count or end < 0:
+            raise ValueError('Pre-Merserk frame range index is outside the source frames.')
+        self.source_count = count
+        self.start, self.end = start, min(count - 1, end)
+        self.count = (self.end - self.start) % count + 1
         self.controls = controls
         self.lock = threading.Lock()
         self.seen = set()
@@ -207,11 +214,13 @@ class _PreparedCapture:
                     os.unlink(os.path.join(self.stage.name, name))
 
     def observe(self, index, image):
-        if not self.start <= index <= self.end:
+        if not 0 <= index < self.source_count:
+            return
+        relative = (index - self.start) % self.source_count
+        if relative >= self.count:
             return
         frame = (image.detach().cpu().float().clone() if isinstance(image, torch.Tensor)
                  else torch.from_numpy(np.array(image, dtype=np.float32) / 255))
-        relative = index - self.start
         with self.lock:
             if relative in self.seen:
                 return
@@ -242,11 +251,16 @@ class _PreparedCapture:
     def use_input(self, images):
         """Capture an unchanged decoded batch without copying an entire Tensor."""
         if self.stage:
-            for index in range(self.start, self.end + 1):
+            for relative in range(self.count):
+                index = (self.start + relative) % self.source_count
                 self.observe(index, images[index])
         else:
-            self.tensor = (images if self.start == 0 and self.count == len(images)
-                           else images[self.start:self.end + 1].clone())
+            if self.start == 0 and self.count == len(images):
+                self.tensor = images
+            elif self.start <= self.end:
+                self.tensor = images[self.start:self.end + 1].clone()
+            else:
+                self.tensor = torch.cat((images[self.start:], images[:self.end + 1]), dim=0)
             self.shape = tuple(images.shape[1:])
             self.seen = set(range(self.count))
 
@@ -630,8 +644,8 @@ def _inputs_with_gpu_stabilization(cls):
     inputs['optional']['merserk_upload_chunk_mib'] = ('FLOAT', {
         'default': 0.25, 'min': 0.001, 'max': 16.0, 'step': 0.001,
         'tooltip': 'Maximum upload chunk size in MiB. Non-default values require a compatible Merserk server.'})
-    inputs['optional']['pre_merserk_start'] = ('INT', {'default': 0, 'min': 0, 'tooltip': 'First source frame to capture, zero-based.'})
-    inputs['optional']['pre_merserk_end'] = ('INT', {'default': -1, 'min': -1, 'tooltip': 'Last source frame to capture, inclusive; -1 means all remaining frames.'})
+    inputs['optional']['pre_merserk_start'] = ('INT', {'default': 0, 'min': -9007199254740991, 'tooltip': 'First frame, zero-based; negative indices count back from the last frame.'})
+    inputs['optional']['pre_merserk_end'] = ('INT', {'default': -1, 'min': -9007199254740991, 'tooltip': 'Last frame, inclusive; negative indices count from the end. If before start, the range wraps once.'})
     for name, spec in get_default_image_output_types('VAE_Decode_Pre_Merserk')['required'].items():
         inputs['optional']['pre_merserk_' + name] = spec
     # Reuse shared definitions without changing the established widget order.

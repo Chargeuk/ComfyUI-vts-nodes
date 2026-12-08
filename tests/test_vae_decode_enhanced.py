@@ -62,6 +62,10 @@ class EnhancedTests(unittest.TestCase):
         self.assertNotIn('color_ref', optional)
         for name in ('relayvsr_model', 'relayvsr_vae', 'relayvsr_seed', 'relayvsr_detail'):
             self.assertIn(name, optional)
+        self.assertEqual(optional['pre_merserk_start'][1]['default'], 0)
+        self.assertEqual(optional['pre_merserk_end'][1]['default'], -1)
+        self.assertLess(optional['pre_merserk_start'][1]['min'], -1)
+        self.assertLess(optional['pre_merserk_end'][1]['min'], -1)
         self.assertEqual(optional['merserk_direct_disk_write'][1]['default'], False)
         self.assertEqual(optional['merserk_gpu_stabilization'][1]['default'], False)
         self.assertEqual(optional['merserk_gpu_interpolation_motion'][1]['default'], False)
@@ -736,10 +740,42 @@ class EnhancedTests(unittest.TestCase):
             pre_merserk_start=1, pre_merserk_end=999)
         self.assertTrue(torch.equal(selected, final[1:]))
         self.assertNotEqual(selected.untyped_storage().data_ptr(), final.untyped_storage().data_ptr())
-        for start, end in ((-1, -1), (len(final), -1), (2, 1), (0, -2)):
+        for start, end in ((-len(final) - 1, -1), (len(final), -1), (0, -len(final) - 1), (1.5, -1), (0, True)):
             with self.subTest(start=start, end=end), self.assertRaisesRegex(ValueError, 'frame range'):
                 self.node.decode(self.vae, {'samples': z}, tile_size_x=0, temporal_size=0,
                                  pre_merserk_start=start, pre_merserk_end=end)
+
+    def test_pre_merserk_negative_and_wrap_ranges_for_tensor_and_disk(self):
+        z = self.z[:, :, :2]
+        final, _, _, _, _ = self.node.decode(self.vae, {'samples': z}, tile_size_x=0, temporal_size=0)
+        cases = ((-1, -1, [4]), (4, 1, [4, 0, 1]), (2, -2, [2, 3]), (-2, 1, [3, 4, 0, 1]))
+        for start, end, indices in cases:
+            with self.subTest(start=start, end=end), tempfile.TemporaryDirectory() as directory:
+                _, _, _, _, tensor = self.node.decode(self.vae, {'samples': z}, tile_size_x=0, temporal_size=0,
+                    pre_merserk_start=start, pre_merserk_end=end)
+                self.assertTrue(torch.equal(tensor, final[indices]))
+                self.assertNotEqual(tensor.untyped_storage().data_ptr(), final.untyped_storage().data_ptr())
+                _, _, _, _, disk = self.node.decode(self.vae, {'samples': z}, tile_size_x=0, temporal_size=0,
+                    pre_merserk_start=start, pre_merserk_end=end, pre_merserk_return_type='DiskImage',
+                    pre_merserk_output_dir=directory, pre_merserk_prefix='selected',
+                    pre_merserk_start_sequence=7, pre_merserk_format='png', pre_merserk_num_workers=0)
+                expected = (final[indices].clamp(0, 1) * 255).to(torch.uint8).float() / 255
+                self.assertTrue(torch.equal(disk.materialize(), expected))
+                self.assertEqual(sorted(p.name for p in Path(directory).glob('selected_*.png')),
+                                 [f'selected_{7 + i:06d}.png' for i in range(len(indices))])
+
+    def test_pre_merserk_prepared_observer_orders_wrapped_indices(self):
+        controls = dict(return_type='Tensor', output_dir='./tmp/images', prefix='test', start_sequence=0,
+                        format='png', quality=95, compression_level=3, num_workers=0)
+        capture = NODE._PreparedCapture(5, 3, 1, controls)
+        try:
+            for index in (0, 3, 1, 4, 2):
+                with Image.new('RGB', (2, 2), (index * 10, 0, 0)) as frame:
+                    capture.observe(index, frame)
+            result = capture.finish()
+        finally:
+            capture.close()
+        self.assertEqual([round(float(frame[0, 0, 0]) * 255) for frame in result], [30, 40, 0, 10])
 
     def test_pre_merserk_disk_outputs_reject_overlapping_filenames(self):
         with tempfile.TemporaryDirectory() as directory:
