@@ -1,8 +1,12 @@
 """Independent spatial/temporal VAE tiling and optional video postprocessing."""
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 import logging
 import os
 import shutil
 import sys
+import tempfile
+import threading
 import weakref
 
 import folder_paths
@@ -19,7 +23,7 @@ from VTS_VAEDecodeTiledColourMatch import _context_video, _fast_decoder_class, _
 from VTS_MiniMaxH3MotionContext import FRAME_PER_TOKEN, _context_length, _pixel_frames, _resize, _steps_for_frames
 from VTS_MerserkTemporalEnhance import (VTSMerserkTemporalEnhance, MerserkStartupError,
                                          MerserkInterpolationUnavailable)
-from vtsUtils import DiskImage, ensure_image_output_defaults, resolve_list_mapped_output_identity, save_images
+from vtsUtils import DiskImage, ensure_image_output_defaults, get_default_image_output_types, resolve_list_mapped_output_identity, save_images
 from vts_latent_nodes import disk_latent_node
 from vts_h3_context import context_controls, store_context
 from vts_merserk_settings import merserk_input_types, merserk_settings, temporal_options
@@ -159,6 +163,123 @@ def _decode_tiles(vae, latent, decode_piece, tile_x, tile_y, overlap, tile_t, ov
     return output.reshape(-1, height, width, output.shape[-1])
 
 
+class _PreparedCapture:
+    """Collect selected prepared frames, staging disk files without retaining a batch."""
+    def __init__(self, count, start, end, controls):
+        if type(start) is not int or type(end) is not int or start < 0 or start >= count or end < -1 or (end != -1 and end < start):
+            raise ValueError('Pre-Merserk frame range must have a valid non-negative start and an end of -1 or at least start.')
+        self.start, self.end = start, min(count - 1, end if end != -1 else count - 1)
+        self.count = self.end - self.start + 1
+        self.controls = controls
+        self.lock = threading.Lock()
+        self.seen = set()
+        self.tensor = None
+        self.shape = None
+        self.stage = None
+        self.writer = None
+        self.pending = deque()
+        if controls['return_type'] not in ('Tensor', 'DiskImage'):
+            raise ValueError('Pre-Merserk return type must be Tensor or DiskImage.')
+        self.prefix, self.sequence = resolve_list_mapped_output_identity(controls['prefix'], controls['start_sequence'])
+        if controls['return_type'] == 'DiskImage':
+            if not self.prefix or self.prefix in ('.', '..') or any(c in self.prefix for c in '/\\:'):
+                raise ValueError('Pre-Merserk prefix must be a filename, not a path.')
+            os.makedirs(controls['output_dir'], exist_ok=True)
+            workers = controls['num_workers']
+            if type(workers) is not int or workers < 0:
+                raise ValueError('Pre-Merserk image worker count must be a non-negative integer.')
+            self.stage = tempfile.TemporaryDirectory(prefix='vts-pre-merserk-', dir=controls['output_dir'])
+            if workers:
+                self.writer = ThreadPoolExecutor(max_workers=workers, thread_name_prefix='vts-pre-merserk')
+
+    def _drain(self):
+        while self.pending:
+            self.pending.popleft().result()
+
+    def reset(self):
+        with self.lock:
+            self._drain()
+            self.seen.clear()
+            self.tensor = None
+            self.shape = None
+            if self.stage:
+                for name in os.listdir(self.stage.name):
+                    os.unlink(os.path.join(self.stage.name, name))
+
+    def observe(self, index, image):
+        if not self.start <= index <= self.end:
+            return
+        frame = (image.detach().cpu().float().clone() if isinstance(image, torch.Tensor)
+                 else torch.from_numpy(np.array(image, dtype=np.float32) / 255))
+        relative = index - self.start
+        with self.lock:
+            if relative in self.seen:
+                return
+            if self.shape is None:
+                self.shape = tuple(frame.shape)
+            elif self.shape != tuple(frame.shape):
+                raise ValueError('Prepared frames have inconsistent dimensions.')
+            if self.stage:
+                # Preserve exact byte values when converting prepared PIL frames back to disk.
+                if not isinstance(image, torch.Tensor):
+                    frame = torch.nextafter(frame, torch.full_like(frame, float('inf')))
+                def save():
+                    save_images(image=frame.unsqueeze(0), prefix=self.prefix, start_sequence=self.sequence + relative,
+                        output_dir=self.stage.name, format=self.controls['format'], num_workers=0,
+                        compression_level=self.controls['compression_level'], quality=self.controls['quality'])
+                if self.writer:
+                    if len(self.pending) >= self.controls['num_workers']:
+                        self.pending.popleft().result()
+                    self.pending.append(self.writer.submit(save))
+                else:
+                    save()
+            else:
+                if self.tensor is None:
+                    self.tensor = torch.empty((self.count, *self.shape), dtype=frame.dtype, device='cpu')
+                self.tensor[relative].copy_(frame)
+            self.seen.add(relative)
+
+    def use_input(self, images):
+        """Capture an unchanged decoded batch without copying an entire Tensor."""
+        if self.stage:
+            for index in range(self.start, self.end + 1):
+                self.observe(index, images[index])
+        else:
+            self.tensor = (images if self.start == 0 and self.count == len(images)
+                           else images[self.start:self.end + 1].clone())
+            self.shape = tuple(images.shape[1:])
+            self.seen = set(range(self.count))
+
+    def finish(self):
+        with self.lock:
+            self._drain()
+        if len(self.seen) != self.count:
+            raise ValueError('Pre-Merserk capture did not receive all selected frames.')
+        if not self.stage:
+            return self.tensor
+        directory, fmt = self.controls['output_dir'], self.controls['format'].lower()
+        fmt = 'jpg' if fmt == 'jpeg' else fmt
+        for index in range(self.count):
+            filename = f"{self.prefix}_{self.sequence + index:06d}.{fmt}"
+            os.replace(os.path.join(self.stage.name, filename), os.path.join(directory, filename))
+        result = DiskImage(prefix=self.prefix, start_sequence=self.sequence, number_of_images=self.count,
+                           output_dir=directory, format=fmt, image=None,
+                           compression_level=self.controls['compression_level'], quality=self.controls['quality'])
+        result.shape, result.dtype, result.ndim = (self.count, *self.shape), torch.float32, 4
+        DiskImage._saved_images.add(os.path.join(directory, f"{self.prefix}_\\d{{6}}\\.{fmt}"))
+        return result
+
+    def close(self):
+        try:
+            if self.writer:
+                self.writer.shutdown(wait=True, cancel_futures=True)
+        finally:
+            if self.stage:
+                staging_pattern = os.path.join(self.stage.name, f"{self.prefix}_\\d{{6}}\\.{self.controls['format']}")
+                DiskImage._saved_images.discard(staging_pattern)
+                self.stage.cleanup()
+
+
 @disk_latent_node(inputs=('samples', 'context_samples'), outputs=(), prefix='VAE Decode VTS (Enhanced)')
 class VTS_VAEDecodeEnhanced(VTS_VAEDecodeTiled):
     @classmethod
@@ -203,8 +324,8 @@ class VTS_VAEDecodeEnhanced(VTS_VAEDecodeTiled):
         inputs['optional'].update(context_controls('VAE Decode VTS (Enhanced)'))
         return inputs
 
-    RETURN_TYPES = ('IMAGE', 'VTS_H3_VIDEO_CONTEXT', 'INT', 'VTS_VAE_DECODE_ENHANCED_SETTINGS')
-    RETURN_NAMES = ('image', 'corrected_video_context', 'actual_interpolation_multiplier', 'settings')
+    RETURN_TYPES = ('IMAGE', 'VTS_H3_VIDEO_CONTEXT', 'INT', 'VTS_VAE_DECODE_ENHANCED_SETTINGS', 'IMAGE')
+    RETURN_NAMES = ('image', 'corrected_video_context', 'actual_interpolation_multiplier', 'settings', 'pre_merserk_image')
     DESCRIPTION = 'Decode with independent spatial and temporal tiling, optional RelayVSR and Merserk, and an optional H3 continuation context.'
 
     def decode(self, vae, samples, tile_size_x=512, tile_size_y=512, overlap=64,
@@ -214,6 +335,11 @@ class VTS_VAEDecodeEnhanced(VTS_VAEDecodeTiled):
                context_return_type='Tensor', context_output_dir='./tmp/disklatents',
                context_prefix='VAE_Decode_VTS_(Enhanced)', context_start_sequence=0,
                context_compression_level=3, settings=None, **kwargs):
+        pre_start = kwargs.pop('pre_merserk_start', 0)
+        pre_end = kwargs.pop('pre_merserk_end', -1)
+        pre_controls = {name: kwargs.pop('pre_merserk_' + name, spec[1]['default'])
+                        for name, spec in get_default_image_output_types('VAE_Decode_Pre_Merserk')['required'].items()}
+        pre_controls = ensure_image_output_defaults(pre_controls)
         local = dict(tile_size_x=tile_size_x, tile_size_y=tile_size_y, overlap=overlap,
                      temporal_size=temporal_size, temporal_overlap=temporal_overlap,
                      fast_vae_keep_loaded=fast_vae_keep_loaded, relayvsr_detail=relayvsr_detail,
@@ -329,11 +455,22 @@ class VTS_VAEDecodeEnhanced(VTS_VAEDecodeTiled):
             images, = VSRDecode.execute(relayvsr_vae, sampled, images, relayvsr_detail)
         if context_source == 'Processed frames (before Merserk)':
             context_images = images[-frame_count:].clone()
+        capture = _PreparedCapture(len(images), pre_start, pre_end, pre_controls)
         actual = 1
         staged = None
         # This tail contains only selected, pre-codec frames at continuation resolution.
         tail_frames = []
         try:
+            if pre_controls['return_type'] == 'DiskImage' and kwargs['return_type'] == 'DiskImage':
+                final_prefix, final_start = resolve_list_mapped_output_identity(kwargs['prefix'], kwargs['start_sequence'])
+                final_format = kwargs['format'].lower().replace('jpeg', 'jpg')
+                pre_format = pre_controls['format'].lower().replace('jpeg', 'jpg')
+                same_destination = (os.path.realpath(kwargs['output_dir']) == os.path.realpath(pre_controls['output_dir'])
+                                    and final_prefix == capture.prefix and final_format == pre_format)
+                max_final_count = ((len(images) - 1) * multiplier + 1) if enable_merserk else len(images)
+                if (same_destination and final_start <= capture.sequence + capture.count - 1
+                        and capture.sequence <= final_start + max_final_count - 1):
+                    raise ValueError('Pre-Merserk and final DiskImage filenames overlap; choose a different prefix, directory or sequence.')
             if enable_merserk:
                 # Before Send retains the historical multiplier bypass; After Merserk can shrink.
                 if (options.get('enable_scaling', True) and options.get('sizing_mode', 'Scale to Min') == 'Multiplier'
@@ -381,7 +518,9 @@ class VTS_VAEDecodeEnhanced(VTS_VAEDecodeTiled):
                     if direct_disk_write:
                         options['_direct_tail_indices'] = list(range(first_selected, expected_output, selected_stride))
 
+                options['_prepared_frame_observer'] = capture.observe
                 def run_merserk():
+                    capture.reset()
                     select_tail()
                     return VTSMerserkTemporalEnhance().enhance_with_multiplier(images, return_type=kwargs['return_type'], **options)
 
@@ -405,7 +544,11 @@ class VTS_VAEDecodeEnhanced(VTS_VAEDecodeTiled):
                     if kwargs['return_type'] == 'DiskImage':
                         result_images, actual = run_merserk()
                     else:
+                        capture.reset()
                         result_images, actual = images, 1
+                # A local passthrough or a startup fallback can return the input directly.
+                if not capture.seen:
+                    capture.use_input(images)
                 if kwargs['return_type'] == 'DiskImage':
                     staged = result_images
                     del images
@@ -417,6 +560,8 @@ class VTS_VAEDecodeEnhanced(VTS_VAEDecodeTiled):
                     raise ValueError('Merserk returned an inconsistent frame count.')
                 if staged is not None and merserk_context and actual != (multiplier if original_count > 1 else 1):
                     raise ValueError('Merserk returned an unexpected interpolation multiplier for context.')
+            if not enable_merserk:
+                capture.use_input(images)
             if has_context and not provided:
                 if merserk_context:
                     if staged is not None:
@@ -437,7 +582,7 @@ class VTS_VAEDecodeEnhanced(VTS_VAEDecodeTiled):
                 context = {'video': encoded.detach().clone(), 'frame_count': frame_count, 'source_frames': source_frames}
             context = store_context(context, context_return_type, context_output_dir, context_prefix, context_start_sequence, context_compression_level)
             if kwargs['return_type'] == 'Tensor':
-                return images, context, actual, effective
+                return images, context, actual, effective, capture.finish()
             if staged is not None:
                 # Publish only after context succeeds; each staged file stays on the same filesystem.
                 directory = kwargs['output_dir']
@@ -450,13 +595,14 @@ class VTS_VAEDecodeEnhanced(VTS_VAEDecodeTiled):
                 result.shape, result.dtype, result.ndim = staged.shape, staged.dtype, staged.ndim
                 DiskImage._saved_images.add(os.path.join(directory, f"{prefix}_\\d{{6}}\\.{kwargs['format']}"))
                 model_management.soft_empty_cache()
-                return result, context, actual, effective
+                return result, context, actual, effective, capture.finish()
             prefix, start = resolve_list_mapped_output_identity(kwargs['prefix'], kwargs['start_sequence'])
             paths = save_images(image=images, prefix=prefix, start_sequence=start, output_dir=kwargs['output_dir'], format=kwargs['format'], num_workers=kwargs['num_workers'], compression_level=kwargs['compression_level'], quality=kwargs['quality'])
             result = DiskImage(prefix=prefix, start_sequence=start, number_of_images=len(paths), output_dir=kwargs['output_dir'], format=kwargs['format'], image=images, compression_level=kwargs['compression_level'], quality=kwargs['quality'])
             model_management.soft_empty_cache()
-            return result, context, actual, effective
+            return result, context, actual, effective, capture.finish()
         finally:
+            capture.close()
             if staged is not None:
                 shutil.rmtree(staged.output_dir, ignore_errors=True)
 
@@ -484,6 +630,10 @@ def _inputs_with_gpu_stabilization(cls):
     inputs['optional']['merserk_upload_chunk_mib'] = ('FLOAT', {
         'default': 0.25, 'min': 0.001, 'max': 16.0, 'step': 0.001,
         'tooltip': 'Maximum upload chunk size in MiB. Non-default values require a compatible Merserk server.'})
+    inputs['optional']['pre_merserk_start'] = ('INT', {'default': 0, 'min': 0, 'tooltip': 'First source frame to capture, zero-based.'})
+    inputs['optional']['pre_merserk_end'] = ('INT', {'default': -1, 'min': -1, 'tooltip': 'Last source frame to capture, inclusive; -1 means all remaining frames.'})
+    for name, spec in get_default_image_output_types('VAE_Decode_Pre_Merserk')['required'].items():
+        inputs['optional']['pre_merserk_' + name] = spec
     # Reuse shared definitions without changing the established widget order.
     for name, spec in merserk_input_types().items():
         if name in inputs['optional']:

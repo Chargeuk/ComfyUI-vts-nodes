@@ -65,7 +65,7 @@ class EnhancedTests(unittest.TestCase):
         self.assertEqual(optional['merserk_direct_disk_write'][1]['default'], False)
         self.assertEqual(optional['merserk_gpu_stabilization'][1]['default'], False)
         self.assertEqual(optional['merserk_gpu_interpolation_motion'][1]['default'], False)
-        self.assertEqual(list(optional)[-8:], ['merserk_gpu_stabilization', 'merserk_frame_limit', 'merserk_gpu_interpolation_motion', 'settings', 'merserk_downscaling', 'merserk_png_encode_workers', 'merserk_upload_format', 'merserk_upload_chunk_mib'])
+        self.assertEqual(list(optional)[-18:-10], ['merserk_gpu_stabilization', 'merserk_frame_limit', 'merserk_gpu_interpolation_motion', 'settings', 'merserk_downscaling', 'merserk_png_encode_workers', 'merserk_upload_format', 'merserk_upload_chunk_mib'])
         self.assertEqual(optional['merserk_downscaling'][0], ['Downscale Before Send', 'Downscale After Merserk'])
         self.assertEqual(optional['merserk_png_encode_workers'][1]['default'], 2)
         self.assertEqual(optional['merserk_frame_limit'][1]['default'], 10)
@@ -100,7 +100,8 @@ class EnhancedTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 NODE._effective_settings({}, old_bundle)
             self.assertEqual(decoder['optional']['settings'][0], settings_node.RETURN_TYPES[0])
-            self.assertEqual(self.node.RETURN_TYPES[-1], settings_node.RETURN_TYPES[0])
+            self.assertEqual(self.node.RETURN_TYPES[3], settings_node.RETURN_TYPES[0])
+            self.assertEqual(self.node.RETURN_TYPES[4], 'IMAGE')
             self.assertIs(NODE.NODE_CLASS_MAPPINGS['VTS VAE Decode Enhanced Settings'], type(settings_node))
             for excluded in ('samples', 'vae', 'relayvsr_model', 'relayvsr_vae', 'relayvsr_seed',
                              'fast_vae_name', 'return_type', 'output_dir', 'prefix', 'start_sequence',
@@ -127,7 +128,7 @@ class EnhancedTests(unittest.TestCase):
                     relayvsr_detail=0.9, enable_merserk=False, settings=bundle,
                     merserk_sizing_mode='Scale to Min', merserk_server_url='http://local:7865', merserk_png_encode_workers=1,
                     return_type='Tensor')
-                self.assertEqual(len(result), 4)
+                self.assertEqual(len(result), 5)
                 self.assertEqual(result[3], bundle)
         self.assertEqual(len(seen), 2)
         self.assertTrue(all(item['_png_encode_workers'] == 2049 for item in seen))
@@ -291,7 +292,7 @@ class EnhancedTests(unittest.TestCase):
             for x, y, t in ((0, 0, 0), (48, 32, 0), (0, 0, 17), (48, 32, 17)):
                 with self.subTest(x=x, y=y, t=t):
                     calls.clear()
-                    output, _, _, _ = self.node.decode(vae, {'samples': self.z}, fast_vae_name='fast',
+                    output, _, _, _, _ = self.node.decode(vae, {'samples': self.z}, fast_vae_name='fast',
                         tile_size_x=x, tile_size_y=y, overlap=16, temporal_size=t,
                         temporal_overlap=8, return_type='Tensor')
                     self.assertTrue(torch.allclose(output, expected, atol=1e-6))
@@ -339,7 +340,7 @@ class EnhancedTests(unittest.TestCase):
         for options, scaling in cases:
             with self.subTest(options=options), patch.object(NODE.VTSMerserkTemporalEnhance, 'enhance',
                                                             side_effect=lambda images, **kw: (images,)) as enhance:
-                images, _, actual, _ = self.node.decode(self.vae, {'samples': self.z[:, :, :1]},
+                images, _, actual, _, _ = self.node.decode(self.vae, {'samples': self.z[:, :, :1]},
                     tile_size_x=0, temporal_size=0, enable_merserk=True,
                     merserk_nr_style='None', merserk_interpolation_multiplier=2,
                     return_type='Tensor', **options)
@@ -367,7 +368,7 @@ class EnhancedTests(unittest.TestCase):
             result = torch.stack([images[0], *[f for pair in zip(images[1:], images[1:]) for f in pair]])
             return (result,)
         with patch.object(NODE.VTSMerserkTemporalEnhance, 'enhance', side_effect=interpolate):
-            images, context, actual, _ = self.node.decode(self.vae, {'samples': self.z},
+            images, context, actual, _, _ = self.node.decode(self.vae, {'samples': self.z},
                 tile_size_x=0, temporal_size=0, relayvsr_model=object(), relayvsr_detail=0,
                 enable_merserk=True, merserk_interpolation_multiplier=2, return_type='Tensor')
         self.assertEqual(len(images), (NODE._pixel_frames(17) - 1) * 2 + 1)
@@ -412,7 +413,7 @@ class EnhancedTests(unittest.TestCase):
                      patch.object(NODE.DiskImage,'materialize',side_effect=AssertionError('disk materialize')), \
                      patch.object(NODE,'resolve_list_mapped_output_identity',return_value=('mapped_list_000001',7)), \
                      patch.object(Image.Image,'save',save):
-                    result, context, actual, _ = self.node.decode(self.vae, {'samples':z}, tile_size_x=0,
+                    result, context, actual, _, _ = self.node.decode(self.vae, {'samples':z}, tile_size_x=0,
                         temporal_size=0, enable_merserk=True, merserk_sizing_mode='None',
                         merserk_interpolation_multiplier=2, merserk_num_workers=3,
                         context_source=selection, context_length='5', return_type='DiskImage',
@@ -453,7 +454,7 @@ class EnhancedTests(unittest.TestCase):
                 with patch.object(merserk, 'connect', socket), patch.object(merserk, '_windows_path', str), \
                      patch.object(self.vae, 'encode', side_effect=encode), \
                      patch.object(NODE, 'resolve_list_mapped_output_identity', return_value=('mapped_list_000001', 7)):
-                    result, context, actual, _ = self.node.decode(self.vae, {'samples': z}, tile_size_x=0,
+                    result, context, actual, _, _ = self.node.decode(self.vae, {'samples': z}, tile_size_x=0,
                         temporal_size=0, enable_merserk=True, merserk_direct_disk_write=True,
                         merserk_sizing_mode='None', merserk_interpolation_multiplier=2,
                         context_source=selection, context_length='5', return_type='DiskImage',
@@ -497,7 +498,7 @@ class EnhancedTests(unittest.TestCase):
             return torch.zeros(1, 24, NODE._steps_for_frames(len(images)), 4, 6)
         with tempfile.TemporaryDirectory() as directory, patch.object(merserk, 'connect', StartupSocket), \
              patch.object(merserk, '_windows_path', str), patch.object(self.vae, 'encode', side_effect=encode):
-            result, context, actual, _ = self.node.decode(self.vae, {'samples': z}, tile_size_x=0,
+            result, context, actual, _, _ = self.node.decode(self.vae, {'samples': z}, tile_size_x=0,
                 temporal_size=0, enable_merserk=True, merserk_direct_disk_write=True,
                 merserk_server_url='http://configured-host:7865', merserk_sizing_mode='None',
                 merserk_interpolation_multiplier=2, merserk_gpu_interpolation_motion=True, context_source='Merserk — interpolated frames',
@@ -536,7 +537,7 @@ class EnhancedTests(unittest.TestCase):
         merserk = sys.modules[NODE.VTSMerserkTemporalEnhance.__module__]
         z = self.z[:, :, :2]
         with patch.object(merserk, 'connect', StartupSocket):
-            result, _, actual, _ = self.node.decode(self.vae, {'samples': z}, tile_size_x=0,
+            result, _, actual, _, _ = self.node.decode(self.vae, {'samples': z}, tile_size_x=0,
                 temporal_size=0, enable_merserk=True, merserk_server_url='http://configured-host:7865',
                 merserk_sizing_mode='None', merserk_interpolation_multiplier=2, return_type='Tensor')
         first, second = StartupSocket.instances
@@ -560,7 +561,7 @@ class EnhancedTests(unittest.TestCase):
                 with patch.object(merserk, 'connect', side_effect=OSError('offline')) as connect, \
                      patch.object(merserk, '_windows_path', str), patch.object(self.vae, 'encode', side_effect=encode), \
                      patch.object(NODE, 'save_images', side_effect=AssertionError('bulk disk save')):
-                    result, context, actual, _ = self.node.decode(self.vae, {'samples': z}, tile_size_x=0,
+                    result, context, actual, _, _ = self.node.decode(self.vae, {'samples': z}, tile_size_x=0,
                         temporal_size=0, enable_merserk=True, merserk_direct_disk_write=True,
                         merserk_server_url='http://configured-host:7865', merserk_sizing_mode='None',
                         merserk_interpolation_multiplier=2, context_source=selection, context_length='5',
@@ -596,7 +597,7 @@ class EnhancedTests(unittest.TestCase):
         z = self.z[:, :, :2]
         expected = self.vae.decode(z).reshape(-1, 64, 96, 3)
         with patch.object(merserk, 'connect', StartupSocket):
-            result, _, actual, _ = self.node.decode(self.vae, {'samples': z}, tile_size_x=0,
+            result, _, actual, _, _ = self.node.decode(self.vae, {'samples': z}, tile_size_x=0,
                 temporal_size=0, enable_merserk=True, merserk_sizing_mode='None', return_type='Tensor')
         self.assertEqual(len(StartupSocket.instances), 1)
         self.assertEqual(StartupSocket.instances[0].frames, [])
@@ -614,7 +615,7 @@ class EnhancedTests(unittest.TestCase):
         expected = self.vae.decode(z).reshape(-1, 64, 96, 3)
         with patch.object(merserk, 'connect', fixture.Socket), \
              patch.object(NODE.VTSMerserkTemporalEnhance, '_ready', side_effect=TimeoutError('deadline')):
-            result, _, actual, _ = self.node.decode(self.vae, {'samples': z}, tile_size_x=0,
+            result, _, actual, _, _ = self.node.decode(self.vae, {'samples': z}, tile_size_x=0,
                 temporal_size=0, enable_merserk=True, merserk_sizing_mode='None', return_type='Tensor')
         self.assertEqual(fixture.Socket.instances[0].frames, [])
         self.assertEqual(actual, 1)
@@ -622,7 +623,7 @@ class EnhancedTests(unittest.TestCase):
 
     def test_malformed_server_url_falls_back_but_post_upload_errors_propagate(self):
         z = self.z[:, :, :1]
-        result, _, actual, _ = self.node.decode(self.vae, {'samples': z}, tile_size_x=0, temporal_size=0,
+        result, _, actual, _, _ = self.node.decode(self.vae, {'samples': z}, tile_size_x=0, temporal_size=0,
             enable_merserk=True, merserk_server_url='not a URL', merserk_sizing_mode='None',
             return_type='Tensor')
         self.assertEqual((len(result), actual), (1, 1))
@@ -644,7 +645,7 @@ class EnhancedTests(unittest.TestCase):
             with patch.object(merserk,'connect',side_effect=AssertionError('offline pass-through')), \
                  patch.object(self.vae,'encode',side_effect=encode), \
                  patch.object(NODE,'save_images',side_effect=AssertionError('bulk save')):
-                result, context, actual, _ = self.node.decode(self.vae, {'samples':z}, tile_size_x=0,
+                result, context, actual, _, _ = self.node.decode(self.vae, {'samples':z}, tile_size_x=0,
                     temporal_size=0, enable_merserk=True, merserk_sizing_mode='None',
                     merserk_nr_style='None', context_source='Merserk — original frames',
                     context_length='5', return_type='DiskImage', output_dir=output_dir,
@@ -688,7 +689,7 @@ class EnhancedTests(unittest.TestCase):
                 with patch.object(merserk,'connect',side_effect=AssertionError('offline path')), \
                      patch.object(Image.Image,'save',save), \
                      patch.object(NODE,'save_images',side_effect=AssertionError('bulk save')):
-                    result, _, _, _ = self.node.decode(self.vae, {'samples':self.z[:, :, :1]}, tile_size_x=0,
+                    result, _, _, _, _ = self.node.decode(self.vae, {'samples':self.z[:, :, :1]}, tile_size_x=0,
                         temporal_size=0, enable_merserk=True, merserk_sizing_mode='None',
                         merserk_nr_style='None', return_type='DiskImage', output_dir=directory,
                         format='webp', quality=quality, compression_level=3, num_workers=0)
@@ -714,20 +715,107 @@ class EnhancedTests(unittest.TestCase):
         import nodes
         import comfy_extras.nodes_wan as wan
         with patch.object(wan, 'RelayVSRConditioning', Cond), patch.object(wan, 'VSRDecode', Decode), patch.object(nodes, 'KSampler', Sampler):
-            result, context, actual, _ = self.node.decode(self.vae, {'samples': self.z}, tile_size_x=0,
+            result, context, actual, _, pre = self.node.decode(self.vae, {'samples': self.z}, tile_size_x=0,
                 temporal_size=0, relayvsr_model=object(), relayvsr_vae=object(), relayvsr_seed=42, relayvsr_detail=0.5,
                 context_source='Decoded frames (before RelayVSR)', context_length='22', return_type='Tensor')
         self.assertEqual([entry[0] for entry in calls], ['conditioning', 'sampler', 'decode'])
         self.assertTrue(torch.equal(calls[0][1], calls[2][2]))
         self.assertTrue(torch.allclose(result, calls[0][1] + 0.1))
+        self.assertTrue(torch.equal(pre, result))
+        self.assertEqual(pre.data_ptr(), result.data_ptr())
         self.assertEqual(calls[1][1][1:6], (42, 1, 1.0, 'euler', 'simple'))
         self.assertEqual(context['frame_count'], 22)
         self.assertEqual(actual, 1)
 
+    def test_pre_merserk_ranges_and_source_isolation(self):
+        z = self.z[:, :, :2]
+        final, _, _, _, pre = self.node.decode(self.vae, {'samples': z}, tile_size_x=0, temporal_size=0)
+        self.assertTrue(torch.equal(pre, final))
+        self.assertEqual(pre.data_ptr(), final.data_ptr())
+        _, _, _, _, selected = self.node.decode(self.vae, {'samples': z}, tile_size_x=0, temporal_size=0,
+            pre_merserk_start=1, pre_merserk_end=999)
+        self.assertTrue(torch.equal(selected, final[1:]))
+        self.assertNotEqual(selected.untyped_storage().data_ptr(), final.untyped_storage().data_ptr())
+        for start, end in ((-1, -1), (len(final), -1), (2, 1), (0, -2)):
+            with self.subTest(start=start, end=end), self.assertRaisesRegex(ValueError, 'frame range'):
+                self.node.decode(self.vae, {'samples': z}, tile_size_x=0, temporal_size=0,
+                                 pre_merserk_start=start, pre_merserk_end=end)
+
+    def test_pre_merserk_disk_outputs_reject_overlapping_filenames(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaisesRegex(ValueError, 'filenames overlap'):
+                self.node.decode(self.vae, {'samples': self.z[:, :, :2]}, tile_size_x=0, temporal_size=0,
+                    return_type='DiskImage', output_dir=directory, prefix='same', start_sequence=2, format='png',
+                    pre_merserk_return_type='DiskImage', pre_merserk_output_dir=directory,
+                    pre_merserk_prefix='same', pre_merserk_start_sequence=3, pre_merserk_format='png')
+            self.assertFalse(list(Path(directory).iterdir()))
+
+    def test_pre_merserk_disk_retry_replaces_incomplete_staging(self):
+        with tempfile.TemporaryDirectory() as directory:
+            controls = dict(return_type='DiskImage', output_dir=directory, prefix='retry', start_sequence=9,
+                            format='png', quality=95, compression_level=3, num_workers=2)
+            capture = NODE._PreparedCapture(2, 0, -1, controls)
+            stage_pattern = os.path.join(capture.stage.name, r'retry_\d{6}\.png')
+            try:
+                capture.observe(0, torch.full((2, 2, 3), 0.2))
+                capture.reset()
+                capture.observe(1, torch.full((2, 2, 3), 0.8))
+                capture.observe(0, torch.full((2, 2, 3), 0.4))
+                capture.observe(0, torch.full((2, 2, 3), 0.6))
+                result = capture.finish()
+            finally:
+                capture.close()
+            values = result.materialize()
+            self.assertNotIn(stage_pattern, NODE.DiskImage._saved_images)
+            self.assertIn(os.path.join(directory, r'retry_\d{6}\.png'), NODE.DiskImage._saved_images)
+            self.assertEqual((result.start_sequence, len(result)), (9, 2))
+            self.assertAlmostEqual(float(values[0, 0, 0, 0]), 0.4, places=2)
+            self.assertAlmostEqual(float(values[1, 0, 0, 0]), 0.8, places=2)
+            self.assertFalse(list(Path(directory).glob('vts-pre-merserk-*')))
+
+    def test_pre_merserk_matches_actual_upload_and_disk_sequence(self):
+        import numpy as np
+        fixture_spec = importlib.util.spec_from_file_location('vts_pre_capture_socket_fixture',
+            Path(__file__).with_name('test_merserk_temporal.py'))
+        fixture = importlib.util.module_from_spec(fixture_spec)
+        fixture_spec.loader.exec_module(fixture)
+        socket = fixture.Socket
+        merserk = sys.modules[NODE.VTSMerserkTemporalEnhance.__module__]
+        z = torch.rand(1, 24, 2, 8, 12)
+        source = self.vae.decode(z).reshape(-1, 128, 192, 3)
+        for after, disk in ((False, False), (False, True), (True, False)):
+            with self.subTest(after=after, disk=disk), tempfile.TemporaryDirectory() as directory:
+                socket.instances=[]; socket.bad_index=False; socket.error_after=None; socket.recovery_failures=0
+                socket.ready_fields = {'downscale_after_merserk': True} if after else {}
+                with patch.object(merserk, 'connect', socket):
+                    final, _, actual, _, pre = self.node.decode(self.vae, {'samples': z}, tile_size_x=0,
+                        temporal_size=0, enable_merserk=True, merserk_sizing_mode='Scale to Min',
+                        merserk_smallMaxSize=64, merserk_largeMaxSize=64, merserk_scale_type='large',
+                        merserk_crop='center', merserk_downscaling=('Downscale After Merserk' if after else 'Downscale Before Send'),
+                        pre_merserk_start=1, pre_merserk_end=3,
+                        pre_merserk_return_type=('DiskImage' if disk else 'Tensor'),
+                        pre_merserk_output_dir=directory, pre_merserk_prefix='prepared',
+                        pre_merserk_start_sequence=7, pre_merserk_format='png', pre_merserk_num_workers=0,
+                        return_type='Tensor')
+                uploaded = socket.instances[-1].frames
+                expected = torch.stack([torch.from_numpy(np.array(frame, dtype=np.float32) / 255) for frame in uploaded[1:4]])
+                if disk:
+                    self.assertIsInstance(pre, NODE.DiskImage)
+                    self.assertEqual((pre.start_sequence, pre.number_of_images), (7, 3))
+                    self.assertEqual(sorted(path.name for path in Path(directory).glob('prepared_*.png')),
+                                     ['prepared_000007.png', 'prepared_000008.png', 'prepared_000009.png'])
+                    self.assertFalse(list(Path(directory).glob('vts-pre-merserk-*')))
+                    self.assertTrue(torch.equal(pre.materialize(), expected))
+                else:
+                    self.assertTrue(torch.equal(pre, expected))
+                self.assertEqual(tuple(expected.shape[1:3]), (128, 192) if after else (64, 64))
+                self.assertEqual((len(final), actual), (len(source), 1))
+                self.assertTrue(torch.equal(source, self.vae.decode(z).reshape_as(source)))
+
     def test_provided_context_copies_tail_and_does_not_encode(self):
         provided = torch.rand(1, 24, 17, 4, 6)
         with patch.object(self.vae, 'encode', side_effect=AssertionError('unexpected encoding')):
-            _, context, _, _ = self.node.decode(self.vae, {'samples': self.z}, tile_size_x=0, temporal_size=0,
+            _, context, _, _, _ = self.node.decode(self.vae, {'samples': self.z}, tile_size_x=0, temporal_size=0,
                 context_samples={'samples': provided}, context_source='Provided context samples',
                 context_length='22', return_type='Tensor')
         self.assertTrue(torch.equal(context['video'], provided[:, :, 10:]))

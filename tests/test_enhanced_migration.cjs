@@ -100,6 +100,17 @@ vm.runInNewContext(source, {app: {registerExtension(value) { extension = value; 
     assert.deepEqual(valuesOf(untouched), [...ambiguous, false, 10, false, "Downscale Before Send", 2, "PNG", 0.25]);
     const saved = {}; untouched.onSerialize(saved);
     assert.equal(saved.properties?.vts_enhanced_direct_schema, undefined);
+    // New capture controls are appended without moving old saved widgets.
+    const capture = [["pre_merserk_start", 0], ["pre_merserk_end", -1], ["pre_merserk_return_type", "Tensor"],
+        ["pre_merserk_prefix", "VAE_Decode_Pre_Merserk"], ["pre_merserk_start_sequence", 0],
+        ["pre_merserk_output_dir", "./tmp/images"], ["pre_merserk_format", "jpg"],
+        ["pre_merserk_num_workers", 16], ["pre_merserk_compression_level", 9], ["pre_merserk_quality", 95]];
+    entries.push(...capture);
+    const addedDefaults = capture.map(([, value]) => value);
+    assert.deepEqual(valuesOf(load(legacy)), [...current, ...addedDefaults]);
+    assert.deepEqual(valuesOf(load(current)), [...current, ...addedDefaults]);
+    assert.deepEqual(valuesOf(load([...current, ...addedDefaults])), [...current, ...addedDefaults]);
+    assert.deepEqual(valuesOf(load(preChunk)), [...preChunk, 0.25, ...addedDefaults]);
     function Standalone() {}
     const previous = function () {};
     Standalone.prototype.onConfigure = previous;

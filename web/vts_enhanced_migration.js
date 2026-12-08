@@ -48,7 +48,9 @@ app.registerExtension({
             const workers = index("merserk_png_encode_workers");
             const uploadFormat = index("merserk_upload_format");
             const chunk = index("merserk_upload_chunk_mib");
-            const beforeChunk = chunk === widgets.length - 1 ? chunk : widgets.length;
+            const preMerserk = index("pre_merserk_start");
+            const baselineEnd = preMerserk >= 0 ? preMerserk : widgets.length;
+            const beforeChunk = chunk === baselineEnd - 1 ? chunk : baselineEnd;
             const beforeUpload = uploadFormat === beforeChunk - 1 ? uploadFormat : beforeChunk;
             const beforeWorkers = workers === beforeUpload - 1 ? workers : beforeUpload;
             const suffixLength = downscaling === beforeWorkers - 1 ? downscaling : beforeWorkers;
@@ -60,7 +62,7 @@ app.registerExtension({
                     || (values.length !== oldWidgetCount - 1 && values.length !== oldWidgetCount
                         && values.length !== suffixEnd && values.length !== beforeMotion && values.length !== suffixLength
                         && values.length !== beforeWorkers && values.length !== beforeUpload && values.length !== beforeChunk
-                        && values.length !== widgets.length)) return result;
+                        && values.length !== baselineEnd && values.length !== widgets.length)) return result;
             const linked = name => (info.inputs ?? []).some(input =>
                 (input.name === name || input.widget?.name === name) && input.link != null);
             if (typeof values[direct] === "boolean"

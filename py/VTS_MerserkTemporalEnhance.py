@@ -306,7 +306,7 @@ class VTSMerserkTemporalEnhance(ScaleToMinDimensions):
                 _frame_observer=None, _enhanced_output=False, _direct_disk_write=False,
                 _direct_tail_indices=None, gpu_stabilization=False, frame_limit=10,
                 gpu_interpolation_motion=False, _downscale_after_merserk=False, _png_encode_workers=3, _upload_format="PNG", _upload_chunk_mib=0.25,
-                _independent_iterations=None, _preserve_originals=False):
+                _independent_iterations=None, _preserve_originals=False, _prepared_frame_observer=None):
         if _independent_iterations is not None and (type(_independent_iterations) is not int or _independent_iterations < 1):
             raise ValueError("Independent iterations must be a positive integer.")
         if (isinstance(_upload_chunk_mib, bool) or not isinstance(_upload_chunk_mib, (int, float))
@@ -454,6 +454,8 @@ class VTSMerserkTemporalEnhance(ScaleToMinDimensions):
                     reduced = image.resize(upload_size, Image.Resampling.LANCZOS)
                     image.close()
                     image = reduced
+                if _prepared_frame_observer is not None:
+                    _prepared_frame_observer(index, image)
                 return image
 
             def save_frame(index, image):
