@@ -953,3 +953,214 @@ def test_refinement_real_mixed_precision_linear_eligible_and_fused_dispatch(monk
         torch.testing.assert_close(actual, expected)
     finally:
         manager.eject()
+
+
+
+def test_merge_weighted_factors_cache_and_mixed_fallback(setup, caplog):
+    import logging
+    from comfy.weight_adapter.lora import LoRAAdapter
+
+    table, _ = setup
+    model = Model(table)
+    module = model.model.diffusion_model.blocks[0].adaln_proj.linear
+    state = [0]
+    a = torch.arange(16, dtype=torch.float32).reshape(2, 8) / 9
+    b = torch.arange(6, dtype=torch.float32).reshape(3, 2) / 7
+    c = torch.arange(8, dtype=torch.float32).reshape(1, 8) / 3
+    d = torch.tensor([[1.], [-2.], [3.]])
+
+    def hook(name, up, down, alpha, strength, stage_index):
+        result = stage._StageHook(module, LoRAAdapter(set(), (up, down, alpha, None, None, None)),
+                                  strength, stage_index, state, True)
+        result._lora_name = name
+        return result
+
+    cache = {}
+    with caplog.at_level(logging.INFO):
+        first = stage._merge_stage_hooks([hook("a", b, a, 3., .5, 0),
+                                          hook("b", d, c, None, -.25, 0)], cache, "Stage 1", state)
+        second = stage._merge_stage_hooks([hook("a", b, a, 3., .5, 1),
+                                           hook("b", d, c, None, -.25, 1)], cache, "Stage 2", state)
+        refine = stage._merge_stage_hooks([hook("a", b, a, 3., .5, None),
+                                           hook("b", d, c, None, -.25, None)], cache, "Refine", state)
+    assert len(first) == len(second) == len(refine) == 1
+    assert first[0]._cpu_weights is second[0]._cpu_weights is refine[0]._cpu_weights
+    down_a, up_a, down_b, up_b = first[0]._cpu_weights
+    assert down_a is a and up_a is b and down_b is c and up_b is d
+    assert first[0].adapter.strengths == (.5 * 3 / 2, -.25)
+    reordered = stage._merge_stage_hooks([hook("b", d, c, None, -.25, 1),
+                                         hook("a", b, a, 3., .5, 1)], cache, "Stage 2", state)
+    assert reordered[0]._cpu_weights is not first[0]._cpu_weights
+    changed_strength = stage._merge_stage_hooks([hook("a", b, a, 3., -.1, 1),
+                                                hook("b", d, c, None, .7, 1)], cache, "Stage 2", state)
+    assert changed_strength[0]._cpu_weights is first[0]._cpu_weights
+    assert changed_strength[0].adapter.strengths != first[0].adapter.strengths
+    assert "Stage 2 reused prepared CPU factors from Stage 1" in caplog.text
+    assert "Refine reused prepared CPU factors from Stage 1" in caplog.text
+    assert "newly grouped adapters [a strength 0.5, b strength -0.25], combined rank 3: 1 layers" in caplog.text
+    assert "Stage 2 full reuse: 1 of 1 eligible grouped layers" in caplog.text
+
+    special = stage._StageHook(module, StandardAdapter(), 1., 0, state, True)
+    special._lora_name = "special"
+    plain = hook("a", b, a, 3., .5, 0)
+    with caplog.at_level(logging.INFO):
+        kept = stage._merge_stage_hooks([plain, special], {}, "Stage 1", state)
+    assert kept == [plain, special]
+    assert "LoRA a strength 0.5 uses existing path" in caplog.text
+    assert "mixed target with nonstandard adapter type StandardAdapter" in caplog.text
+    assert "LoRA special strength 1 uses existing path" in caplog.text
+
+
+def test_merged_stage_switch_and_cleanup_without_recomputation(setup, monkeypatch):
+    from comfy.weight_adapter.lora import LoRAAdapter
+
+    table, files = setup
+    model = Model(table)
+    module = model.model.diffusion_model.blocks[0].adaln_proj.linear
+    x = torch.arange(16, dtype=torch.float32).reshape(2, 8) / 8
+    base = module(x).detach()
+    files.update(a={"id": "a"}, b={"id": "b"}, c={"id": "c"})
+    factors = {
+        "a": (torch.ones(3, 2), torch.ones(2, 8), 4.),
+        "b": (torch.full((3, 1), 2.), torch.ones(1, 8), None),
+        "c": (torch.full((3, 1), 3.), torch.ones(1, 8), None),
+    }
+    key = "diffusion_model.blocks.0.adaln_proj.linear.weight"
+    monkeypatch.setattr(stage.comfy.lora, "load_lora", lambda tensors, keys: {
+        key: LoRAAdapter(set(), (*factors[tensors["id"]], None, None, None))})
+    cache = {}
+    first = [("a", .5, 0), ("b", -.25, 0)]
+    second = [("a", .5, 0), ("c", .25, 0)]
+    patched, select = stage.prepare_stage_loras(model, first, second, switch_stages=True, merge_cache=cache)
+    assert len(cache) == 2
+    def run():
+        result1 = module(x)
+        select(1)
+        result2 = module(x)
+        select(0)
+        result3 = module(x)
+        return result1, result2, result3
+    result1, result2, result3 = sample(patched, run)
+    torch.testing.assert_close(result1, base + 1.5 * x.sum(-1, keepdim=True))
+    torch.testing.assert_close(result2, base + 2.75 * x.sum(-1, keepdim=True))
+    torch.testing.assert_close(result3, result1)
+    assert len(cache) == 2
+    torch.testing.assert_close(module(x), base)
+    assert not module.comfy_force_forward
+
+
+
+def test_merge_singleton_and_specific_fallback_reasons(setup, caplog):
+    import logging
+    from comfy.weight_adapter.lora import LoRAAdapter
+
+    table, _ = setup
+    module = Model(table).model.diffusion_model.blocks[0].adaln_proj.linear
+    state = [0]
+    up, down = torch.ones(3, 2), torch.ones(2, 8)
+
+    def make(name, weights, target=module):
+        hook = stage._StageHook(target, LoRAAdapter(set(), weights), 1., 0, state, True)
+        hook._lora_name = name
+        return hook
+
+    ordinary = make("solo", (up, down, None, None, None, None))
+    dora = make("dora", (up, down, None, None, torch.ones(3), None))
+    bad_shape = make("bad", (torch.ones(4, 2), down, None, None, None, None))
+    conv = make("conv", (up, down, None, None, None, None), nn.Conv2d(8, 3, 1))
+    curve = stage._CurveHook(module, torch.ones(3, 8), 1., 0, state, draft=True)
+    curve._lora_name = "curve"
+    with caplog.at_level(logging.INFO):
+        assert stage._merge_stage_hooks([ordinary], {}, "Stage 1", state) == [ordinary]
+        assert stage._merge_stage_hooks([dora], {}, "Stage 1", state) == [dora]
+        assert stage._merge_stage_hooks([bad_shape], {}, "Stage 1", state) == [bad_shape]
+        assert stage._merge_stage_hooks([conv], {}, "Stage 1", state) == [conv]
+        assert stage._merge_stage_hooks([curve], {}, "Stage 1", state) == [curve]
+    assert "no other compatible adapter targets the layer" in caplog.text
+    assert "DoRA adapter" in caplog.text
+    assert "unmatched linear factor shapes" in caplog.text
+    assert "non-linear target" in caplog.text
+    assert "timestep curve adapter" in caplog.text
+
+
+
+def test_merge_partial_reuse_reports_new_groups_and_custom_operations(setup, caplog):
+    import logging
+    from comfy.weight_adapter.lora import LoRAAdapter
+
+    table, _ = setup
+    blocks = Model(table).model.diffusion_model.blocks
+    modules = [block.adaln_proj.linear for block in blocks]
+    state, cache = [0], {}
+
+    def pair(module, stage_index):
+        hooks = []
+        for name, strength in (("a", .5), ("b", -.25)):
+            adapter = LoRAAdapter(set(), (torch.ones(3, 1), torch.ones(1, 8), None, None, None, None))
+            hook = stage._StageHook(module, adapter, strength, stage_index, state, True)
+            hook._lora_name = name
+            hooks.append(hook)
+        return hooks
+
+    with caplog.at_level(logging.INFO):
+        stage._merge_stage_hooks(pair(modules[0], 0), cache, "Stage 1", state)
+        stage._merge_stage_hooks(pair(modules[0], 1) + pair(modules[1], 1), cache, "Stage 2", state)
+    assert "Stage 2 partial reuse: 1 of 2 eligible grouped layers" in caplog.text
+    assert "Stage 2 newly grouped adapters [a strength 0.5, b strength -0.25], combined rank 2: 1 layers" in caplog.text
+    assert "Stage 2 reused prepared CPU factors from Stage 1 for 1 layers" in caplog.text
+
+    custom = pair(modules[0], 0)[0]
+    custom.adapter.h = lambda x, base: x
+    with caplog.at_level(logging.INFO):
+        assert stage._merge_stage_hooks([custom], {}, "Stage 1", state) == [custom]
+    assert "custom adapter operations" in caplog.text
+
+
+
+def test_grouped_forward_preserves_bfloat16_sequential_adds(setup):
+    from comfy.weight_adapter.lora import LoRAAdapter
+
+    table, _ = setup
+    module = Model(table).model.diffusion_model.blocks[0].adaln_proj.linear.to(torch.bfloat16)
+    state = [0]
+    generator = torch.Generator().manual_seed(42)
+    x = torch.randn(5, 8, generator=generator).to(torch.bfloat16)
+    adapters = []
+    for name, rank, alpha, strength in (("a", 2, 3., .5), ("b", 3, None, -.375)):
+        up = torch.randn(3, rank, generator=generator)
+        down = torch.randn(rank, 8, generator=generator)
+        adapter = LoRAAdapter(set(), (up, down, alpha, None, None, None))
+        hook = stage._StageHook(module, adapter, strength, 0, state, True)
+        hook._lora_name = name
+        adapters.append(hook)
+    try:
+        for hook in adapters:
+            hook.inject()
+        expected = module(x)
+    finally:
+        for hook in reversed(adapters):
+            hook.eject()
+    packed = stage._merge_stage_hooks(adapters, {}, "Stage 1", state)[0]
+    try:
+        packed.inject()
+        actual = module(x)
+    finally:
+        packed.eject()
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def test_grouped_refinement_uses_bounded_chunk_path(setup):
+    from vts_refine_lora import GroupedLoRAAdapter, _GroupedRefineDelta
+
+    table, _ = setup
+    module = Model(table).model.diffusion_model.blocks[0].adaln_proj.linear
+    down = torch.arange(24, dtype=torch.float32).reshape(3, 8) / 20
+    first, second = torch.ones(3, 2), torch.full((3, 1), -2.)
+    adapter = GroupedLoRAAdapter((down[:2], first, down[2:], second), (.5, -.25))
+    hook = _GroupedRefineDelta(module, adapter)
+    x = torch.arange(40, dtype=torch.float32).reshape(5, 8) / 10
+    base = module(x)
+    expected = base + torch.nn.functional.linear(torch.nn.functional.linear(x, down[:2]), first) * .5
+    expected = expected + torch.nn.functional.linear(torch.nn.functional.linear(x, down[2:]), second) * -.25
+    hook.prepare_factors()
+    torch.testing.assert_close(hook.apply(base, x), expected)

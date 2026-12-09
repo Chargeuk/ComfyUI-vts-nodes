@@ -12,9 +12,11 @@ import torch.nn.functional as F
 import comfy.lora
 import comfy.lora_convert
 import comfy.model_management
+import comfy.ops
 import comfy.patcher_extension
 import comfy.utils
 from comfy.weight_adapter.base import WeightAdapterBase
+from comfy.weight_adapter.lora import LoRAAdapter
 from comfy.weight_adapter.bypass import BypassForwardHook
 import folder_paths
 
@@ -22,7 +24,7 @@ _utils_dir = os.path.dirname(__file__)
 if _utils_dir not in sys.path:
     sys.path.append(_utils_dir)
 from vts_filecache_access import cached_path
-from vts_refine_lora import RefinementInjection, optimized_hooks
+from vts_refine_lora import RefinementInjection, optimized_hooks, GroupedLoRAAdapter
 
 
 class _DraftResidency:
@@ -266,7 +268,114 @@ def _shared_weights(source, target):
     return tuple(rebound) if isinstance(new, tuple) else rebound
 
 
-def prepare_stage_loras(model, first_stack, second_stack=None, *, switch_stages=False):
+def _merge_skip_reason(hook, count):
+    if isinstance(hook, _CurveHook):
+        return "timestep curve adapter"
+    if type(hook) is not _StageHook:
+        return "nonstandard hook"
+    adapter, module = hook.adapter, hook.module
+    if type(adapter) is not LoRAAdapter:
+        return f"nonstandard adapter type {type(adapter).__name__}"
+    if any(key in adapter.__dict__ for key in ("h", "g", "bypass_forward")):
+        return "custom adapter operations"
+    if count != 1:
+        return "shared adapter instance"
+    weights = adapter.weights
+    if not isinstance(weights, (tuple, list)) or len(weights) != 6:
+        return "nonstandard LoRA weights"
+    up, down, alpha, mid, dora, reshape = weights
+    if dora is not None:
+        return "DoRA adapter"
+    if mid is not None or reshape is not None:
+        return "LoRA mid/reshape operation"
+    linear = (isinstance(module, torch.nn.Linear) or
+              (isinstance(module, comfy.ops.MixedPrecisionOp) and
+               type(module).__name__ == "Linear" and
+               hasattr(module, "in_features") and hasattr(module, "out_features")))
+    if not linear:
+        return "non-linear target"
+    if (not isinstance(up, torch.Tensor) or not isinstance(down, torch.Tensor)
+            or up.ndim != 2 or down.ndim != 2 or not down.shape[0]
+            or up.shape != (module.out_features, down.shape[0])
+            or down.shape[1] != module.in_features):
+        return "unmatched linear factor shapes"
+    if up.device.type != "cpu" or down.device.type != "cpu":
+        return "unsupported factor device"
+    if alpha is not None and (type(alpha) not in (int, float) or not math.isfinite(alpha)):
+        return "non-finite or unsupported alpha"
+    scale = hook.multiplier * (1.0 if alpha is None else alpha / down.shape[0])
+    if not math.isfinite(scale):
+        return "non-finite strength"
+    return None
+
+
+def _merge_stage_hooks(hooks, cache, label, state):
+    # Special adapters can transform prior output, so preserve the whole chain.
+    groups, counts = {}, {}
+    for hook in hooks:
+        module = getattr(hook, "module", None)
+        if module is not None:
+            groups.setdefault(module, []).append(hook)
+        adapter = getattr(hook, "adapter", None)
+        if adapter is not None:
+            counts[id(adapter)] = counts.get(id(adapter), 0) + 1
+    replacements, created, reused, fallback = {}, {}, {}, {}
+    eligible = 0
+    for module, members in groups.items():
+        reasons = [_merge_skip_reason(hook, counts.get(id(getattr(hook, "adapter", None)), 0))
+                   for hook in members]
+        if any(reasons):
+            special = ", ".join(sorted(set(reason for reason in reasons if reason)))
+            for hook, reason in zip(members, reasons):
+                if reason is None:
+                    reason = f"mixed target with {special}"
+                entry = (getattr(hook, "_lora_name", "Sharp curve"), hook.multiplier, reason)
+                fallback[entry] = fallback.get(entry, 0) + 1
+            continue
+        if len(members) == 1:
+            hook = members[0]
+            entry = (hook._lora_name, hook.multiplier, "no other compatible adapter targets the layer")
+            fallback[entry] = fallback.get(entry, 0) + 1
+            continue
+        eligible += 1
+        # Addition order affects BF16 rounding, so it is part of the cache key.
+        sources = tuple((hook._lora_name, hook.multiplier) for hook in members)
+        # Factor identity is independent of strength, while order remains fixed.
+        signature = (id(module), tuple(hook._lora_name for hook in members))
+        if signature in cache:
+            weights, previous = cache[signature]
+            key = (previous, sources)
+            reused[key] = reused.get(key, 0) + 1
+        else:
+            # Retain native factor pairs without multiplying, casting or concatenation.
+            weights = tuple(value for hook in members for value in
+                            (hook.adapter.weights[1], hook.adapter.weights[0]))
+            cache[signature] = (weights, label)
+            group = (sources, sum(hook.adapter.weights[1].shape[0] for hook in members))
+            created[group] = created.get(group, 0) + 1
+        strengths = tuple(hook.multiplier * (1.0 if hook.adapter.weights[2] is None
+                          else hook.adapter.weights[2] / hook.adapter.weights[1].shape[0]) for hook in members)
+        merged = _StageHook(module, GroupedLoRAAdapter(weights, strengths), 1.0, members[0].stage, state, True)
+        merged._merge_signature = signature
+        replacements[members[0]] = merged
+        for hook in members[1:]:
+            replacements[hook] = None
+    for (sources, rank), layers in created.items():
+        names = ", ".join(f"{name} strength {strength:g}" for name, strength in sources)
+        logging.info("[VTS] %s newly grouped adapters [%s], combined rank %d: %d layers", label, names, rank, layers)
+    for (name, strength, reason), layers in fallback.items():
+        logging.info("[VTS] %s LoRA %s strength %g uses existing path for %d layers: %s", label, name, strength, layers, reason)
+    if reused:
+        count = sum(reused.values())
+        coverage = "full" if count == eligible else "partial"
+        for (previous, sources), layers in reused.items():
+            names = ", ".join(f"{name} strength {strength:g}" for name, strength in sources)
+            logging.info("[VTS] %s reused prepared CPU factors from %s for %d layers: [%s]", label, previous, layers, names)
+        logging.info("[VTS] %s %s reuse: %d of %d eligible grouped layers", label, coverage, count, eligible)
+    return [replacements.get(hook, hook) for hook in hooks if hook not in replacements or replacements[hook] is not None]
+
+
+def prepare_stage_loras(model, first_stack, second_stack=None, *, switch_stages=False, merge_cache=None, stage_label=None):
     """Prepare model-only stack hooks and optionally a stage selector.
 
     CLIP strengths are ignored because conditioning has already been encoded.
@@ -320,6 +429,8 @@ def prepare_stage_loras(model, first_stack, second_stack=None, *, switch_stages=
                     except AttributeError as exc:
                         raise ValueError(f"LoRA {name!r} targets missing model module {key[:-7]!r}") from exc
                     prepared.append(_StageHook(module, adapter, strength, stage, state, True))
+            for hook in prepared:
+                hook._lora_name = name
             stage_hooks[index].extend(prepared)
             # Match per target and occurrence, independently of stack order.
             target_counts = {}
@@ -330,6 +441,24 @@ def prepare_stage_loras(model, first_stack, second_stack=None, *, switch_stages=
                 number = target_counts.get(target, 0)
                 target_counts[target] = number + 1
                 matched[index][(name, occurrence, target, number)] = hook
+
+    if merge_cache is not None:
+        for stage_index, _stack in stages:
+            index = stage_index if switching else 0
+            label = (f"Stage {index + 1}" if switch_stages else (stage_label or "Refine"))
+            stage_hooks[index] = _merge_stage_hooks(stage_hooks[index], merge_cache, label, state)
+            if switch_stages and not switching and first:
+                logging.info("[VTS] Stage 2 shares Stage 1 hooks for the identical stack")
+                merged_count = sum(hasattr(hook, "_merge_signature") for hook in stage_hooks[index])
+                if merged_count:
+                    logging.info("[VTS] Stage 2 full reuse: %d of %d eligible grouped layers from Stage 1",
+                                 merged_count, merged_count)
+            # Share residency only for an identical complete layer set.
+            matched[index] = {key: hook for key, hook in matched[index].items()
+                              if hook in stage_hooks[index]}
+            for hook in stage_hooks[index]:
+                if hasattr(hook, "_merge_signature"):
+                    matched[index][("merged", hook._merge_signature)] = hook
 
     injected = []
     running = [False]

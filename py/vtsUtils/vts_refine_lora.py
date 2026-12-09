@@ -6,8 +6,23 @@ import torch
 import torch.nn.functional as F
 import comfy.ops
 from comfy.weight_adapter.lora import LoRAAdapter
+from comfy.weight_adapter.base import WeightAdapterBase
 
 from vts_h3_ic_adapters import LinearDelta, BlockAdapterScope, _ADAPTER_ROWS, _bounded_mlp_forward
+
+
+class GroupedLoRAAdapter(WeightAdapterBase):
+    """Use one hook while keeping native per-adapter projections and adds."""
+    def __init__(self, weights, strengths):
+        self.weights, self.strengths = weights, strengths
+
+    def bypass_forward(self, original, x, *args, **kwargs):
+        output = original(x, *args, **kwargs)
+        for index, strength in enumerate(self.strengths):
+            down, up = self.weights[index * 2:index * 2 + 2]
+            delta = F.linear(F.linear(x, down.to(dtype=x.dtype)), up.to(dtype=x.dtype))
+            output = output + delta * strength
+        return output
 
 
 class _RefineDelta(LinearDelta):
@@ -70,6 +85,56 @@ class _RefineDelta(LinearDelta):
         # Match native BypassForwardHook, which leaves a false flag on eject.
         if active and not had_force:
             self.module.comfy_force_forward = False
+
+
+class _GroupedRefineDelta(_RefineDelta):
+    def __init__(self, module, adapter):
+        # Eligibility has already checked the shapes; do not scan whole factors
+        # again for each stage merely to construct a grouped hook.
+        self.module = module
+        self._group_source = adapter.weights
+        self.strengths = adapter.strengths
+        self.down, self.up = self._group_source[:2]
+        self._source_factors = (self.down, self.up)
+        self.strength, self.part = self.strengths[0], None
+        self.original = None
+        self.group = [self]
+        self._scope = False
+        self._cached_factors = None
+        self.instance_forward = None
+        self.had_instance_forward = False
+        self.had_force_forward = False
+        self.instance_force_forward = None
+        self.prior_force_forward = False
+
+    def prepare_factors(self):
+        dtype = getattr(getattr(self.module, "weight", None), "dtype", None)
+        if dtype in (torch.float32, torch.float16, torch.bfloat16):
+            self.factors = tuple(value.to(dtype=dtype) for value in self._group_source)
+        else:
+            self.factors = self._group_source
+        self.down, self.up = self.factors[:2]
+
+    def apply(self, result, x):
+        output = result.to(dtype=torch.promote_types(result.dtype, x.dtype)).clone(memory_format=torch.contiguous_format)
+        rows = x.reshape(-1, x.shape[-1])
+        target = output.reshape(-1, output.shape[-1])
+        key = (x.device, x.dtype)
+        if self._scope and self._cached_factors is not None and self._cached_factors[0] == key:
+            factors = self._cached_factors[1]
+        else:
+            factors = tuple(value.to(device=x.device, dtype=x.dtype) for value in self.factors)
+            if self._scope:
+                self._cached_factors = (key, factors)
+        for start in range(0, rows.shape[0], _ADAPTER_ROWS):
+            stop = min(start + _ADAPTER_ROWS, rows.shape[0])
+            for index, strength in enumerate(self.strengths):
+                down, up = factors[index * 2:index * 2 + 2]
+                delta = F.linear(F.linear(rows[start:stop], down), up)
+                delta.mul_(strength)
+                target[start:stop].add_(delta)
+                del delta
+        return output
 
 
 class _RefineBlockScope(BlockAdapterScope):
@@ -172,7 +237,10 @@ def optimized_hooks(hooks, stage_hook_type):
         if module is not None:
             by_module.setdefault(module, []).append(hook)
         if type(hook) is stage_hook_type and adapter_counts[id(hook.adapter)] == 1:
-            converted[hook] = _plain(hook)
+            if type(hook.adapter) is GroupedLoRAAdapter:
+                converted[hook] = _GroupedRefineDelta(hook.module, hook.adapter)
+            else:
+                converted[hook] = _plain(hook)
     eligible = {module for module, members in by_module.items()
                 if all(converted.get(hook) is not None for hook in members)}
     return [converted[hook] if getattr(hook, "module", None) in eligible else hook for hook in hooks]

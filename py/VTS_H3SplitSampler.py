@@ -158,7 +158,8 @@ class VTSMiniMaxH3SplitSampler:
         if upscale_and_refine and (upscale_width % 32 or upscale_height % 32):
             raise ValueError('Split Sampler VTS upscale width and height must be multiples of 32 pixels.')
 
-        stage_model, set_stage = prepare_stage_loras(model, stage_1_lora_stack, stage_2_lora_stack, switch_stages=True)
+        merge_cache = {}
+        stage_model, set_stage = prepare_stage_loras(model, stage_1_lora_stack, stage_2_lora_stack, switch_stages=True, merge_cache=merge_cache)
         if set_stage is not None:
             supported = (k_diffusion_sampling.sample_res_multistep, k_diffusion_sampling.sample_lcm)
             if not isinstance(sampler, comfy.samplers.KSAMPLER) or sampler.sampler_function not in supported:
@@ -190,7 +191,7 @@ class VTSMiniMaxH3SplitSampler:
         _check_refine_guides(selected_negative, 'negative',
                              'inherited draft negative' if refine_negative is None else 'refine_negative', target_hw,
                              _negative_guide_is_active(model, selected_sampler, selected_cfg))
-        refine_model, _ = prepare_stage_loras(model, refine_lora_stack)
+        refine_model, _ = prepare_stage_loras(model, refine_lora_stack, merge_cache=merge_cache, stage_label="Refine")
         out = _sample(refine_model, out, selected_sampler, refine_sigmas,
                       seed if refine_seed == -1 else refine_seed, selected_cfg,
                       selected_positive, selected_negative, video_only=True)
